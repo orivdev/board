@@ -55,8 +55,9 @@ import XCTest
         keep("Chat")
         app.tabBars.buttons["Today"].firstMatch.tap()
         app.buttons["Settings"].firstMatch.tap()
-        app.swipeUp()
-        app.buttons["Connect another device"].firstMatch.tap()
+        let another = app.buttons["Connect another device"].firstMatch
+        if !another.waitForExistence(timeout: 3) || !another.isHittable { app.swipeUp() }
+        another.tap()
         XCTAssertTrue(app.staticTexts["Code"].waitForExistence(timeout: 15))
         keep("Settings")
         app.buttons["Done"].firstMatch.tap()
