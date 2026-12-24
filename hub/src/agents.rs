@@ -99,6 +99,14 @@ pub struct Reading {
     pub tasks: Vec<Task>,
 }
 
+impl Reading {
+    /// The Board reads a project again while its short line is missing, so there is always one.
+    fn settle(&mut self) {
+        if self.line.trim().is_empty() { self.line = self.status.split_inclusive(". ").next().unwrap_or_default().trim().to_owned(); }
+        self.tasks.truncate(40);
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct About {
@@ -120,7 +128,7 @@ Tasks: list every known task that still matters with its present state, then new
     let (answer, tokens) = ask(agent, &prompt)?;
     let mut reading: Reading = read_json(&answer)?;
     if reading.status.trim().is_empty() { return Err("The agent sent an empty summary".into()); }
-    reading.tasks.truncate(40);
+    reading.settle();
     Ok((reading, tokens))
 }
 
@@ -144,6 +152,13 @@ mod tests {
     fn reads_claudes_answer_and_its_tokens() {
         assert_eq!(claude_answer(r#"{"result":"{}","usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":2}}"#), ("{}".to_owned(), 17));
         assert_eq!(claude_answer("plain"), ("plain".to_owned(), 0));
+    }
+
+    #[test]
+    fn a_missing_short_line_comes_from_the_status() {
+        let mut reading = Reading { status: "Version 1.3 is building. Checks come next.".into(), ..Default::default() };
+        reading.settle();
+        assert_eq!(reading.line, "Version 1.3 is building.");
     }
 
     #[test]

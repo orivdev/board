@@ -30,6 +30,8 @@ pub struct Hub {
     t3: T3,
     live: Mutex<Live>,
     saved: Mutex<Saved>,
+    /// When the Board last tried to summarise a project on its own.
+    tried: Mutex<BTreeMap<String, u64>>,
     /// Held while a chat starts, so two quick messages never open two threads.
     starting: Mutex<()>,
     /// When an app last asked for something.
@@ -131,6 +133,7 @@ impl Hub {
             access,
             live: Mutex::new(Live { spans: store::load("day.json"), ..Default::default() }),
             saved: Mutex::new(store::load("board.json")),
+            tried: Mutex::default(),
             starting: Mutex::new(()),
             looked: AtomicU64::new(0),
             loops: Mutex::default(),
@@ -787,11 +790,16 @@ impl Hub {
         if !on || self.saved.lock().unwrap().used_today().summaries >= limit { return; }
         if self.live.lock().unwrap().busy.iter().any(|b| b.starts_with("summary:")) { return; }
         let now = now_ms();
+        let tried = self.tried.lock().unwrap().clone();
         let due = self.snapshot().projects.into_iter().filter(|p| p.state != "quiet" && !p.sessions.is_empty()).filter(|p| {
+            if rests(tried.get(&p.id).copied(), p.summary.as_ref().map(|s| s.at), now) { return false; }
             let wait = if p.state == "running" { 30 } else { 10 } * 60 * 1000;
             p.summary.as_ref().is_none_or(|s| s.line.is_empty() || s.at + wait < now && s.at < p.updated_at)
         }).min_by_key(|p| p.summary.as_ref().map(|s| s.at));
-        if let Some(project) = due { let _ = self.summarise(&project.id); }
+        if let Some(project) = due {
+            self.tried.lock().unwrap().insert(project.id.clone(), now);
+            let _ = self.summarise(&project.id);
+        }
     }
 
     // MARK: New projects
@@ -892,6 +900,11 @@ fn session_state(t: &Value) -> &'static str {
 fn busiest_place(project: &Project) -> Option<&Place> {
     let newest = project.sessions.first().map(|s| s.at.environment.as_str());
     project.places.iter().find(|p| Some(p.environment.as_str()) == newest).or(project.places.first())
+}
+
+/// After a summary that failed, for example because an allowance ran out, a project waits half an hour.
+fn rests(tried: Option<u64>, written: Option<u64>, now: u64) -> bool {
+    tried.is_some_and(|t| written.is_none_or(|w| w < t) && now < t + 30 * 60 * 1000)
 }
 
 /// The same project can be on several machines; its repository, or else its name, ties them together.
@@ -1052,6 +1065,16 @@ mod tests {
         assert_eq!(first_words("One two three four. Five six seven", 25), "One two three four.");
         assert_eq!(first_words("éééééééé", 4), "éééé…");
         assert_eq!(first_words("a [b c", 40), "a [b c");
+    }
+
+    #[test]
+    fn a_failed_summary_is_not_tried_again_at_once() {
+        let minute = 60 * 1000;
+        assert!(!rests(None, None, minute));
+        assert!(rests(Some(minute), None, 2 * minute));
+        assert!(rests(Some(5 * minute), Some(minute), 6 * minute));
+        assert!(!rests(Some(5 * minute), Some(6 * minute), 7 * minute));
+        assert!(!rests(Some(minute), None, 31 * minute));
     }
 
     #[test]
