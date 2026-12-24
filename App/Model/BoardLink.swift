@@ -53,10 +53,19 @@ enum Keychain {
     private static let kinds = [true, false]
 
     private static func item(_ modern: Bool) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "dev.oriv.board", kSecAttrAccount as String: "board", kSecUseDataProtectionKeychain as String: modern]
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Bundle.main.bundleIdentifier ?? "dev.oriv.board", kSecAttrAccount as String: "board", kSecUseDataProtectionKeychain as String: modern]
     }
 
+    #if DEBUG
+    /// Test runs keep the key in memory, so they never touch the keychain.
+    private static let testing = ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES"] != nil
+    nonisolated(unsafe) private static var forNow: String?
+    #endif
+
     static func read() -> String? {
+        #if DEBUG
+        if testing { return forNow }
+        #endif
         for kind in kinds {
             var query = item(kind)
             query[kSecReturnData as String] = true
@@ -67,6 +76,9 @@ enum Keychain {
     }
 
     static func save(_ key: String) throws {
+        #if DEBUG
+        if testing { forNow = key; return }
+        #endif
         remove()
         for kind in kinds {
             var new = item(kind)
@@ -77,5 +89,10 @@ enum Keychain {
         throw BoardError(text: "The key could not be saved in the keychain")
     }
 
-    static func remove() { for kind in kinds { SecItemDelete(item(kind) as CFDictionary) } }
+    static func remove() {
+        #if DEBUG
+        if testing { forNow = nil; return }
+        #endif
+        for kind in kinds { SecItemDelete(item(kind) as CFDictionary) }
+    }
 }

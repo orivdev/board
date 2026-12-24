@@ -66,6 +66,41 @@ struct Project: Codable, Identifiable, Hashable, Sendable {
     var design: Design?
     var stack: [Fact]
     var hasChat: Bool
+    var doing: String
+    var tasks: [WorkItem]
+    var shipped: [Shipped]
+    /// Stretches of work since yesterday, as [from, to].
+    var spans: [[Double]]
+
+    var done: Int { tasks.count { $0.state == "done" } }
+    var progress: Double { tasks.isEmpty ? 0 : Double(done) / Double(tasks.count) }
+    var isMoving: Bool { state == "running" || state == "waiting" }
+    /// What is happening, in one line.
+    var line: String { [summary?.line, summary?.status, now].compactMap(\.self).first { !$0.isEmpty } ?? "" }
+}
+
+struct WorkItem: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var note: String
+    /// doing, next, waiting or done
+    var state: String
+    var at: Double
+    var you: Bool
+    var mine: Bool
+}
+
+struct Shipped: Codable, Identifiable, Hashable, Sendable {
+    var id: String { url }
+    /// The title without a ticket number or a "fix(app):" in front of it.
+    var words: String {
+        let text = title.replacing(/^(?:[A-Z]{2,}-\d+[:\s]+|(?:feat|fix|chore|docs|refactor|perf|test|build|ci|style)(?:\([^)]*\))?!?:\s*)/, with: "")
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+    var kind: String
+    var title: String
+    var url: String
+    var at: Double
 }
 
 struct Place: Codable, Hashable, Sendable {
@@ -87,6 +122,8 @@ struct Session: Codable, Identifiable, Sendable {
     var helpers: Int
     var last: String
     var waitingOn: String
+    var doing: String
+    var about: String
 }
 
 struct Pull: Codable, Identifiable, Sendable {
@@ -154,6 +191,7 @@ struct Layer: Codable, Sendable {
     var jobs: [Job]
     var today: Day
     var recent: [Job]
+    var outside: [String]
 }
 
 struct AgentChoice: Codable, Identifiable, Sendable {
@@ -176,6 +214,9 @@ struct BoardSettings: Codable, Sendable {
     var chatAgent: Agent?
     var summaryAgent = "claude"
     var autoSummaries = false
+    var summariesToday = 0
+    var summaryLimit = 0
+    var tokensToday: Double = 0
 }
 
 struct Fact: Codable, Hashable, Sendable {
@@ -186,10 +227,9 @@ struct Fact: Codable, Hashable, Sendable {
 struct Summary: Codable, Sendable {
     var at: Double
     var agent: String
+    var line: String
     var status: String
-    var done: [String]
-    var next: [String]
-    var blocked: [String]
+    var goal: String
 }
 
 struct Design: Codable, Hashable, Sendable {

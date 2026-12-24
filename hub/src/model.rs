@@ -31,13 +31,17 @@ pub struct Settings {
     pub chat_agent: Option<crate::store::Agent>,
     pub summary_agent: String,
     pub auto_summaries: bool,
+    /// Summaries written today, the most allowed in a day, and the tokens they used where the agent says.
+    pub summaries_today: u32,
+    pub summary_limit: u32,
+    pub tokens_today: u64,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Need {
     pub id: String,
-    /// question, failed, machine, checks or connection
+    /// question, reply, task, failed, machine or connection
     pub kind: String,
     pub title: String,
     pub detail: String,
@@ -71,6 +75,48 @@ pub struct Project {
     pub design: Option<Design>,
     pub stack: Vec<Fact>,
     pub has_chat: bool,
+    /// What the newest working session is doing this minute, in its agent's own words.
+    pub doing: String,
+    pub tasks: Vec<Task>,
+    /// Merged pull requests and releases, newest first.
+    pub shipped: Vec<Shipped>,
+    /// When agents worked since yesterday, as [from, to].
+    pub spans: Vec<[u64; 2]>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    /// Who has it, or what it waits for.
+    pub note: String,
+    /// doing, next, waiting, done or removed
+    pub state: String,
+    /// When it last moved.
+    pub at: u64,
+    /// It waits for the owner.
+    pub you: bool,
+    /// Added by the owner.
+    pub mine: bool,
+    /// The owner chose this state.
+    pub set: bool,
+    /// How many times in a row the agent left it out.
+    pub missed: u32,
+    /// The session it comes from, as the agent counts them.
+    #[serde(skip_serializing)]
+    pub n: usize,
+    pub thread: Option<ThreadRef>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Shipped {
+    /// pull or release
+    pub kind: String,
+    pub title: String,
+    pub url: String,
+    pub at: u64,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -96,6 +142,10 @@ pub struct Session {
     pub helpers: u32,
     pub last: String,
     pub waiting_on: String,
+    /// What it's doing this minute.
+    pub doing: String,
+    /// What it's for and where it is, in one sentence.
+    pub about: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -146,6 +196,8 @@ pub struct Layer {
     pub jobs: Vec<LayerJob>,
     pub today: LayerDay,
     pub recent: Vec<LayerJob>,
+    /// Heavy work on this machine that did not go through the queue.
+    pub outside: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -208,10 +260,16 @@ pub struct Fact {
 pub struct Summary {
     pub at: u64,
     pub agent: String,
+    /// The same in one line, for lists.
+    pub line: String,
+    /// What is happening now.
     pub status: String,
-    pub done: Vec<String>,
-    pub next: Vec<String>,
-    pub blocked: Vec<String>,
+    /// What the work is heading for.
+    pub goal: String,
+    /// One sentence for each session, by thread id.
+    pub sessions: std::collections::BTreeMap<String, String>,
+    /// Fingerprint of what the agent read, to avoid asking twice about the same thing.
+    pub seen: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]

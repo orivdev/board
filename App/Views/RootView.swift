@@ -3,13 +3,19 @@ import SwiftUI
 
 /// The places in the app.
 enum Spot: Hashable {
-    case today, chat, projects, library, machines, project(String)
+    case today, tasks, chat, projects, library, machines, project(String)
 
-    static let main: [Spot] = [.today, .chat, .projects, .library, .machines]
+    #if os(macOS)
+    static let main: [Spot] = [.today, .tasks, .chat, .projects, .library, .machines]
+    #else
+    /// A phone has room for five tabs. The library opens from Projects, where it's used.
+    static let main: [Spot] = [.today, .tasks, .chat, .projects, .machines]
+    #endif
 
     var title: String {
         switch self {
         case .today: "Today"
+        case .tasks: "Tasks"
         case .chat: "Chat"
         case .projects, .project: "Projects"
         case .library: "Library"
@@ -20,6 +26,7 @@ enum Spot: Hashable {
     var symbol: String {
         switch self {
         case .today: "sun.max"
+        case .tasks: "checklist"
         case .chat: "bubble.left.and.text.bubble.right"
         case .projects, .project: "square.stack"
         case .library: "swatchpalette"
@@ -30,7 +37,7 @@ enum Spot: Hashable {
 
 struct RootView: View {
     @Environment(BoardModel.self) private var model
-    @State private var spot: Spot? = .today
+    @State var spot: Spot? = .today
     @State private var paths: [Spot: NavigationPath] = [:]
     @State private var showSettings = false
 
@@ -45,11 +52,11 @@ struct RootView: View {
                     Text(model.problem ?? "Reaching the Board…").foregroundStyle(Look.ink2)
                     if model.problem != nil { Button("Disconnect") { model.disconnect() } }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity).background(Look.canvas)
+                .frame(maxWidth: .infinity, maxHeight: .infinity).background { Backdrop() }
             case .ready: places
             }
         }
-        .tint(Look.brand)
+        .tint(Look.brand).buttonBorderShape(.capsule)
         .task {
             #if os(macOS)
             await model.pairFromLaunch()
@@ -75,7 +82,7 @@ struct RootView: View {
                             ProjectTile(name: project.name, size: 20)
                             Text(project.name).lineLimit(1)
                             Spacer()
-                            if project.state == "running" { Circle().fill(Look.brand).frame(width: 7, height: 7).accessibilityLabel("Running") }
+                            if project.state == "running" { Image(systemName: "circle.fill").font(.system(size: 7)).foregroundStyle(Look.hue(project.name)).accessibilityLabel("Working") } else if project.state == "waiting" { Image(systemName: "hourglass").font(.caption2).foregroundStyle(.tertiary).accessibilityLabel("Waiting") }
                         }
                         .tag(Spot.project(project.id))
                     }
@@ -117,6 +124,7 @@ struct RootView: View {
     @ViewBuilder private func root(_ spot: Spot) -> some View {
         switch spot {
         case .today: TodayView()
+        case .tasks: TasksView()
         case .chat: ChatScreen(target: .board("main"), title: "All projects").id("main")
         case .projects: ProjectsView()
         case .library: LibraryView()
@@ -142,8 +150,8 @@ struct ProblemBar: View {
                 Spacer(minLength: 0)
                 if model.board.at > 0 { Ago(at: model.board.at) }
             }
-            .font(OrivType.detail).foregroundStyle(Look.warn)
-            .padding(OrivSpacing.medium).background(Look.warnSoft, in: .rect(cornerRadius: OrivRadius.control))
+            .font(.subheadline).foregroundStyle(Look.warn)
+            .padding(OrivSpacing.medium).background(Look.warnSoft, in: .rect(cornerRadius: Look.inner))
         }
     }
 }

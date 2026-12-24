@@ -27,6 +27,7 @@ import XCTest
     }
 
     func testEveryScreen() throws {
+        XCUIDevice.shared.appearance = ProcessInfo.processInfo.environment["ORIV_BOARD_LOOK"] == "dark" ? .dark : .light
         guard let pair = ProcessInfo.processInfo.environment["ORIV_BOARD_PAIR"]?.split(separator: "|"), pair.count == 2 else { throw XCTSkip("No Board to visit") }
         app.launch()
         let address = app.textFields["Address"]
@@ -39,11 +40,19 @@ import XCTest
             app.buttons["Connect"].tap()
         }
         XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30))
-        for name in ["Today", "Chat", "Projects", "Library", "Machines"] {
+        for name in ["Today", "Tasks", "Projects", "Machines"] {
             app.tabBars.buttons[name].firstMatch.tap()
-            sleep(2)
+            sleep(1)
             keep(name)
         }
+        app.tabBars.buttons["Today"].firstMatch.tap()
+        app.swipeUp()
+        sleep(1)
+        keep("Today, further down")
+        app.tabBars.buttons["Chat"].firstMatch.tap()
+        XCTAssertTrue(app.textFields["Message"].firstMatch.waitForExistence(timeout: 10) || app.textViews["Message"].firstMatch.exists)
+        sleep(2)
+        keep("Chat")
         app.tabBars.buttons["Today"].firstMatch.tap()
         app.buttons["Settings"].firstMatch.tap()
         app.swipeUp()
@@ -52,16 +61,28 @@ import XCTest
         keep("Settings")
         app.buttons["Done"].firstMatch.tap()
         app.tabBars.buttons["Projects"].firstMatch.tap()
+        app.buttons["Library"].firstMatch.tap()
+        sleep(1)
+        keep("Library")
+        app.navigationBars.buttons.firstMatch.tap()
         app.buttons["New project"].firstMatch.tap()
         sleep(1)
         keep("New project")
         app.buttons["Cancel"].firstMatch.tap()
-        let project = app.scrollViews.firstMatch.buttons.element(boundBy: 0)
-        project.tap()
-        sleep(2)
+        app.scrollViews.firstMatch.buttons.element(boundBy: 0).tap()
+        sleep(1)
         keep("Project")
         app.swipeUp()
         sleep(1)
         keep("Project, further down")
+        app.segmentedControls.buttons["Tasks"].firstMatch.tap()
+        sleep(1)
+        keep("Project tasks")
+        // The phone can change its look while the app is open, for example at sunset.
+        XCUIDevice.shared.appearance = XCUIDevice.shared.appearance == .dark ? .light : .dark
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        sleep(2)
+        keep("Other look")
     }
 }

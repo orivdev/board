@@ -7,6 +7,7 @@ mod layer;
 mod model;
 mod starter;
 mod store;
+mod tasks;
 mod t3;
 
 use std::sync::Arc;

@@ -20,6 +20,29 @@ Threads pile up quickly, so the Board is strict about them:
 - Summaries and design readouts run the agent's command once, without permission to change anything, and leave no thread.
 - The agents in both chats are told to use the threads that exist, and to ask before opening one. That part is an instruction, not a lock.
 
+## Keeping track
+
+To keep track, the Board only reads. It asks one kind of thing at a time, waits for the answer, then pauses:
+
+| What | While an app is open | Otherwise |
+|---|---|---|
+| Oriv Layer jobs | 6 seconds | 1 minute |
+| Sessions in T3 Code | 15 seconds | 1 minute |
+| The step each working session is on (at most 8) | 15 seconds | not read |
+| Processor, memory, storage | 1 minute | 5 minutes |
+| Projects and agents | 5 minutes | 15 minutes |
+| GitHub, per project | 5 minutes while it moves, hourly when quiet | the same |
+
+An app counts as open for two minutes after it last asked for something. The Mac app asks only while its window can be seen and someone used that Mac in the last three minutes, so a Mac that passes messages on for an iPhone doesn't keep the Board busy. Opening one refreshes everything at once. T3 Code already keeps a plain description of each command an agent runs, so the live step costs no AI.
+
+Summaries and tasks are the only part that uses an AI. The agent you choose reads the last messages of up to six sessions and answers with one line, a status, a goal and tasks. A working project gets a new one at most every 30 minutes, and others 10 minutes after they change. Nothing is written when nothing was said. `summary_limit` in `config.json` caps a day at 80.
+
+Your own changes to a task win over what an agent reads later, and a task you remove does not come back for two weeks. Finished tasks stay for a week. `day.json` holds the times agents worked.
+
+## Oriv Layer
+
+On the machine that runs the Board, it runs `oriv-layer status --json` and `oriv-layer report --json`, and changes nothing. A job belongs to a project when it runs in the project's folder or one of its Git worktrees. Set `oriv_layer` in `config.json` if the program is somewhere unusual.
+
 ## Safety
 
 - The Board listens on `127.0.0.1` only.

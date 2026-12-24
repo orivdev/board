@@ -55,6 +55,8 @@ pub struct Config {
     pub summary_agent: String,
     /// Off by default, because each summary uses some of the agent's allowance.
     pub auto_summaries: bool,
+    /// The most summaries the Board writes by itself in a day.
+    pub summary_limit: u32,
     /// Path of the `oriv-layer` program; empty finds it in the usual places.
     pub oriv_layer: String,
 }
@@ -73,6 +75,7 @@ impl Default for Config {
             chat_agent: Agent { instance_id: "claudeAgent".into(), model: "claude-sonnet-5-6".into() },
             summary_agent: "claude".into(),
             auto_summaries: false,
+            summary_limit: 80,
             oriv_layer: String::new(),
         }
     }

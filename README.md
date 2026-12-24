@@ -11,11 +11,12 @@
 
 Agents work on many projects, on several machines, all day. Oriv Board shows what moved, what is stuck and what needs you, and lets you answer from wherever you are.
 
-- **Today:** the questions waiting for you, what is moving, and what finished.
+- **Today:** what needs you, what each project is doing in plain words, and the day so far: when agents worked and what shipped.
+- **Tasks:** what is being done, what comes next and what waits for you, for every project. They are read from what your agents say. You can add, finish or remove tasks, or hand one to the agent.
 - **One chat for everything, and one for each project.** Your message goes to an agent in [T3 Code](https://t3.codes), which passes work on to the right session. A chat stays in one thread. It never opens extra ones without asking you.
 - **Projects:** found by themselves from T3 Code on every linked machine, with pull request checks, tech stack, a short summary and the design system read from the code.
 - **Library:** your usual tech stacks, designs and working agreements. New projects start from them, saved in files that Claude Code, Codex and Antigravity read.
-- **Machines:** processor, memory, storage, and the jobs waiting in [Oriv Layer](https://github.com/orivdev/layer).
+- **Machines:** processor, memory, storage, and the heavy jobs running or waiting in [Oriv Layer](https://github.com/orivdev/layer), by project.
 
 ## Status
 
@@ -56,7 +57,8 @@ oriv-board pair                      # a one-time code for the first device
 
 ## Good to know
 
-- Chats and summaries use your own Claude, Codex or Antigravity allowance. Summaries are written when you ask, unless you switch on "Keep summaries up to date".
+- Chats and summaries use your own Claude, Codex or Antigravity allowance. Summaries and tasks are written when you ask, unless you switch on "Keep summaries up to date". One reads about 10,000 tokens on the smallest model, only when a project has news, and at most 80 times a day.
+- Everything else is read without AI, and slows down while no app is open. See [how it keeps track](docs/ARCHITECTURE.md#keeping-track).
 - A connected device can start work on your machines. The iPhone app asks for Face ID, and you can remove a lost device in Settings.
 - T3 Code's approval lasts 30 days. The Board reminds you before it ends.
 

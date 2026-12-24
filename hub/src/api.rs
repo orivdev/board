@@ -109,6 +109,7 @@ fn handle(hub: &Arc<Hub>, mut request: Request) {
     } else if !known && path != "/v1/pair" {
         (401, json!({ "error": "This device is not paired" }))
     } else {
+        hub.look();
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(hub, &method, path, query, body))) {
             Ok(Some(Ok(value))) => (200, value),
@@ -128,6 +129,8 @@ struct Message {
     environment: String,
     thread: String,
     text: String,
+    action: String,
+    id: String,
     request: String,
     agent: Option<Agent>,
     fresh: bool,
@@ -160,6 +163,7 @@ fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) 
             match path {
                 "/v1/pair" => join(&m.code, &m.name).map(|key| json!({ "key": key })),
                 "/v1/code" => new_code().map(|code| json!({ "code": code })),
+                "/v1/task" => done(hub.change_task(&m.project, &m.action, &m.id, &m.text)),
                 "/v1/forget" => done(forget(&m.with)),
                 "/v1/chat" => done(hub.say(&m.with, &m.text, &m.request, m.agent, m.fresh)),
                 "/v1/thread" => done(hub.send(&at, &m.text, &m.request)),

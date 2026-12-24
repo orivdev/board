@@ -15,7 +15,7 @@ struct ConnectView: View {
     #endif
 
     var body: some View {
-        Screen(title: "Connect to your Board", lede: "The Board is a small program on one of your machines that's always on. This device only needs its address and a one-time code.") {
+        Screen(title: "Connect to your Board", lede: "The Board is a small program on one of your machines that's always on. This device only needs its address and a one-time code.", width: 480, centered: true) {
             VStack(alignment: .leading, spacing: OrivSpacing.large) {
                 if Cloud.container != nil {
                     Picker("Connect", selection: $cloud) {
@@ -25,15 +25,15 @@ struct ConnectView: View {
                     .pickerStyle(.segmented).labelsHidden()
                 }
                 if cloud {
-                    Text("Works anywhere. One of your Macs passes messages to the Board, using the same Apple account as this device.").font(OrivType.detail).foregroundStyle(Look.ink3)
+                    Text("Works anywhere. One of your Macs passes messages to the Board, using the same Apple account as this device.").font(.subheadline).foregroundStyle(Look.ink3)
                 } else {
                     field("Address", "macserver.example.ts.net:8443", $address)
                 }
                 VStack(alignment: .leading, spacing: OrivSpacing.xs) {
                     field("Code", "ABCD-EFGH", $code)
-                    Text("On a connected device: Settings, Connect another device. For the first one, run oriv-board pair on the Board's machine.").font(OrivType.detail).foregroundStyle(Look.ink3)
+                    Text("On a connected device: Settings, Connect another device. For the first one, run `oriv-board pair` on the Board's machine.").font(.subheadline).foregroundStyle(Look.ink3).fixedSize(horizontal: false, vertical: true)
                 }
-                if let problem { Text(problem).foregroundStyle(Look.bad) }
+                if let problem = problem ?? model.problem { Text(problem).foregroundStyle(Look.bad) }
                 Button {
                     working = true
                     problem = nil
@@ -44,9 +44,9 @@ struct ConnectView: View {
                         working = false
                     }
                 } label: { if working { ProgressView().controlSize(.small) } else { Text("Connect") } }
-                    .buttonStyle(MainButton()).disabled((address.isEmpty && !cloud) || code.isEmpty || working).keyboardShortcut(.defaultAction)
+                    .mainButton().disabled((address.isEmpty && !cloud) || code.isEmpty || working).keyboardShortcut(.defaultAction)
             }
-            .frame(maxWidth: 420, alignment: .leading)
+            .solidCard()
         }
         .onOpenURL { url in
             // oriv-board://pair?address=…&code=… fills the form in; you still choose Connect.
@@ -58,7 +58,7 @@ struct ConnectView: View {
 
     private func field(_ title: String, _ example: String, _ text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: OrivSpacing.xs) {
-            Text(title).font(OrivType.headline).foregroundStyle(Look.ink)
+            Text(title).font(Look.name).foregroundStyle(Look.ink)
             TextField(title, text: text, prompt: Text(example)).textFieldStyle(.roundedBorder).autocorrectionDisabled().accessibilityLabel(title)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -98,7 +98,7 @@ struct SettingsView: View {
                 Section {
                     Picker("Summaries are written by", selection: $settings.summaryAgent) { ForEach(["claude", "codex", "antigravity"], id: \.self) { Text(agentName($0)).tag($0) } }
                     Toggle("Keep summaries up to date", isOn: $settings.autoSummaries)
-                } header: { Text("Summaries") } footer: { Text("When this is on, the Board refreshes active projects at most every two hours. Each summary uses a little of that agent's allowance.") }
+                } header: { Text("Summaries") } footer: { Text("When this is on, the Board reads a working project every half hour, and any project soon after it finishes something. Each summary uses a little of that agent's allowance. Today: \(model.board.settings.summariesToday) of at most \(model.board.settings.summaryLimit)\(model.board.settings.tokensToday > 0 ? ", about \(Int(model.board.settings.tokensToday / 1000)) thousand tokens" : "").") }
                 #if os(iOS)
                 Section { Toggle("Ask for Face ID", isOn: $lock) } footer: { Text("Oriv Board can start work on your machines, so it locks when you leave it.") }
                 #endif
@@ -111,17 +111,17 @@ struct SettingsView: View {
                 }
                 #endif
                 Section {
-                    ForEach(devices, id: \.self) { device in
-                        HStack {
-                            Text(device)
-                            Spacer()
-                            Button("Remove", role: .destructive) { removing = device }.buttonStyle(.borderless)
-                        }
-                    }
                     if let code {
                         LabeledContent("Code") { Text(code).font(.title2.monospaced()).textSelection(.enabled).accessibilityLabel(code.map(String.init).joined(separator: " ")) }
                     } else {
                         Button("Connect another device") { Task { await model.attempt { code = try await model.newCode() } } }
+                    }
+                    ForEach(devices, id: \.self) { device in
+                        HStack {
+                            Text(device)
+                            Spacer()
+                            Button("Remove", role: .destructive) { removing = device }.buttonStyle(.borderless).foregroundStyle(Look.bad)
+                        }
                     }
                 } header: { Text("Devices") } footer: { if code != nil { Text("Open Oriv Board on the other device and enter this code. It works once, for 10 minutes.") } }
                 Section("Board") {
@@ -138,7 +138,7 @@ struct SettingsView: View {
             } message: { _ in Text("It can't see or steer your projects until you connect it again.") }
         }
         #if os(macOS)
-        .frame(width: 520, height: 480)
+        .frame(minWidth: 540, idealWidth: 580, minHeight: 480, idealHeight: 780)
         #endif
         .onAppear { settings = model.board.settings }
         .task { devices = (try? await model.devices()) ?? [] }
@@ -164,7 +164,7 @@ struct AppLock<Content: View>: View {
                 if lock && !open {
                     VStack(spacing: OrivSpacing.large) {
                         Image(systemName: "lock").font(.largeTitle).foregroundStyle(Look.brand)
-                        Button("Unlock") { Task { await ask() } }.buttonStyle(MainButton())
+                        Button("Unlock") { Task { await ask() } }.mainButton()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity).background(Look.canvas).ignoresSafeArea()
                 } else if phase != .active {

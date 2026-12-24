@@ -25,9 +25,9 @@ struct ChatScreen: View {
                 ForEach(chat.messages) { Bubble(mine: $0.mine, text: $0.text) }
                 if let pending { Bubble(mine: true, text: pending.text).opacity(0.6) }
                 if chat.working || pending != nil {
-                    HStack(spacing: OrivSpacing.small) { ProgressView().controlSize(.small); Text("\(agentName(shownAgent.instanceId)) is working…").font(OrivType.detail).foregroundStyle(Look.ink3) }
+                    HStack(spacing: OrivSpacing.small) { ProgressView().controlSize(.small); Text("\(agentName(shownAgent.instanceId)) is working…").font(.subheadline).foregroundStyle(Look.ink3) }
                 } else if !chat.problem.isEmpty {
-                    Text(chat.problem).font(OrivType.detail).foregroundStyle(Look.bad)
+                    Text(chat.problem).font(.subheadline).foregroundStyle(Look.bad)
                 }
             }
             .frame(maxWidth: 760, alignment: .leading).padding(OrivSpacing.larger).frame(maxWidth: .infinity)
@@ -35,9 +35,13 @@ struct ChatScreen: View {
         .defaultScrollAnchor(.bottom)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollDismissesKeyboard(.interactively)
-        .background(Look.canvas)
-        .safeAreaInset(edge: .bottom) { composer }
+        .background { Backdrop() }
+        .safeAreaBar(edge: .bottom) { composer }
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .navigationTitle(title).toolbarTitleDisplayModeInline()
+        #if os(iOS)
+        .navigationSubtitle(isBoardChat ? "\(agentName(shownAgent.instanceId)) answers" : "")
+        #endif
         .toolbar { if isBoardChat { ToolbarItem(placement: .primaryAction) { agentMenu } } }
         .task(id: target) { await follow() }
     }
@@ -46,9 +50,9 @@ struct ChatScreen: View {
         VStack(alignment: .leading, spacing: OrivSpacing.medium) {
             Text(target == .board("main") ? "Ask about any project, or tell one what to do." : "Ask about this project, or tell it what to do.").font(Look.title).foregroundStyle(Look.ink)
             if isBoardChat {
-                Text("Your message goes to an agent in T3 Code. It reads the real sessions first, passes work on to the right one, and asks you before anything that's hard to undo.").font(OrivType.body).foregroundStyle(Look.ink2)
+                Text("Your message goes to an agent in T3 Code. It reads the real sessions first, passes work on to the right one, and asks you before anything that's hard to undo.").font(.body).foregroundStyle(Look.ink2)
                 ForEach(target == .board("main") ? ["What needs me today?", "What is blocked, and on what?", "What finished since yesterday?"] : ["Where does this stand?", "What should happen next?"], id: \.self) { idea in
-                    Button(idea) { draft = idea; writing = true }.buttonStyle(.bordered)
+                    Button(idea) { draft = idea; writing = true }.buttonStyle(.glass)
                 }
             }
         }
@@ -70,19 +74,19 @@ struct ChatScreen: View {
             }
             Button("Start over", systemImage: "square.and.pencil") { fresh = true; chat.messages = []; writing = true }
         } label: {
-            Label(agentName(shownAgent.instanceId), systemImage: "person.crop.circle").labelStyle(.titleAndIcon)
+            Label(agentName(shownAgent.instanceId), systemImage: "sparkles").labelStyle(.titleAndIcon)
         }
     }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: OrivSpacing.xs) {
-            if let problem { Text(problem).font(OrivType.detail).foregroundStyle(Look.bad) }
+            if let problem { Text(problem).font(.subheadline).foregroundStyle(Look.bad) }
             if let agent, agent != Agent(instanceId: chat.agent, model: chat.model), !chat.messages.isEmpty {
-                Text("\(agentName(agent.instanceId)) answers from your next message on, in this same chat.").font(OrivType.detail).foregroundStyle(Look.ink3)
+                Text("\(agentName(agent.instanceId)) answers from your next message on, in this same chat.").font(.subheadline).foregroundStyle(Look.ink3)
             }
-            if fresh { Text("Your next message starts this chat over. The old one goes to T3 Code's archive.").font(OrivType.detail).foregroundStyle(Look.ink3) }
+            if fresh { Text("Your next message starts this chat over. The old one goes to T3 Code's archive.").font(.subheadline).foregroundStyle(Look.ink3) }
             HStack(alignment: .bottom, spacing: OrivSpacing.small) {
-                TextField("Message", text: $draft, axis: .vertical).textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(OrivType.body)
+                TextField("Message", text: $draft, axis: .vertical).textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(.body)
                     #if os(macOS)
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
@@ -91,15 +95,13 @@ struct ChatScreen: View {
                     }
                     #endif
                     .padding(.vertical, OrivSpacing.xs)
-                Button("Send", systemImage: "arrow.up.circle.fill", action: send).labelStyle(.iconOnly).font(.title2).buttonStyle(.plain)
+                Button("Send", systemImage: "arrow.up.circle.fill", action: send).labelStyle(.iconOnly).font(.title).buttonStyle(.plain)
                     .foregroundStyle(canSend ? Look.brand : Look.ink3.opacity(0.5)).disabled(!canSend)
             }
             .padding(.horizontal, OrivSpacing.medium).padding(.vertical, OrivSpacing.small)
-            .background(Look.surface, in: .rect(cornerRadius: OrivRadius.thumbnail))
-            .overlay { RoundedRectangle(cornerRadius: OrivRadius.thumbnail).strokeBorder(writing ? Look.brand.opacity(0.6) : Look.line) }
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
         }
         .frame(maxWidth: 760).padding(.horizontal, OrivSpacing.large).padding(.vertical, OrivSpacing.small).frame(maxWidth: .infinity)
-        .background(Look.canvas)
     }
 
     private var canSend: Bool { pending == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -128,7 +130,7 @@ struct ChatScreen: View {
 
     private func follow() async {
         while !Task.isCancelled {
-            if !fresh { await load() }
+            if !fresh, !loaded || BoardModel.someoneLooks { await load() }
             try? await Task.sleep(for: .seconds(chat.working || pending != nil ? 2 : 8))
         }
     }
@@ -158,9 +160,9 @@ struct Bubble: View {
             VStack(alignment: .leading, spacing: OrivSpacing.small) {
                 ForEach(Array(Block.split(text).enumerated()), id: \.offset) { $0.element }
             }
-            .foregroundStyle(Look.ink)
-            .padding(mine ? OrivSpacing.medium : 0)
-            .background(mine ? Look.brandSoft : .clear, in: .rect(cornerRadius: OrivRadius.card))
+            .foregroundStyle(mine ? .white : Look.ink)
+            .padding(.horizontal, mine ? 15 : 0).padding(.vertical, mine ? 10 : 0)
+            .background(mine ? AnyShapeStyle(Look.brandFill.gradient) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 21))
             if !mine { Spacer(minLength: 0) }
         }
         .textSelection(.enabled)
@@ -176,13 +178,13 @@ struct Block: View {
 
     var body: some View {
         switch kind {
-        case .text: Text(rich).font(OrivType.body)
-        case .heading: Text(rich).font(OrivType.title).padding(.top, OrivSpacing.xs)
+        case .text: Text(rich).font(.body)
+        case .heading: Text(rich).font(.headline).padding(.top, OrivSpacing.xs)
         case .item(let mark):
-            HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.small) { Text(mark).foregroundStyle(Look.ink3).monospacedDigit(); Text(rich) }.font(OrivType.body)
+            HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.small) { Text(mark).foregroundStyle(Look.ink3).monospacedDigit(); Text(rich) }.font(.body)
         case .code:
-            ScrollView(.horizontal) { Text(text).font(OrivType.detail.monospaced()).padding(OrivSpacing.medium) }
-                .background(Look.subtle, in: .rect(cornerRadius: OrivRadius.control))
+            ScrollView(.horizontal) { Text(text).font(.subheadline.monospaced()).padding(OrivSpacing.medium) }
+                .background(Look.subtle, in: .rect(cornerRadius: Look.inner))
         }
     }
 

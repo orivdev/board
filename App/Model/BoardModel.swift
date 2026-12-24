@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import os
 #if os(macOS)
+import AppKit
 import ServiceManagement
 #endif
 
@@ -12,7 +13,7 @@ final class BoardModel {
     enum Phase { case unpaired, connecting, ready }
 
     private(set) var phase: Phase = .connecting
-    private(set) var board = Snapshot()
+    private(set) var board = Snapshot() { didSet { Look.share(board.projects.map(\.name)) } }
     /// What went wrong last, in words; nil when the Board answers.
     private(set) var problem: String?
     private(set) var link: (any BoardLink)?
@@ -40,6 +41,7 @@ final class BoardModel {
     var throughCloud: Bool { address == Self.cloud }
 
     private func connect() {
+        Look.share(board.projects.map(\.name))
         guard !address.isEmpty, let key = Keychain.read() else { phase = .unpaired; return }
         if throughCloud { link = CloudLink(key: key) } else if let url = URL(string: address) { link = DirectLink(address: url, key: key) }
         phase = link == nil ? .unpaired : board.at > 0 ? .ready : .connecting
@@ -99,10 +101,14 @@ final class BoardModel {
     }
 
     #if os(macOS)
+    @ObservationIgnored private var launched = false
+
     /// Connects a Mac nobody is sitting at, for example over SSH, in place of any earlier connection:
     /// open --env ORIV_BOARD_PAIR="<address, or iCloud>|<code>" [--env ORIV_BOARD_RELAY=1] -a "Oriv Board"
     func pairFromLaunch() async {
         let environment = ProcessInfo.processInfo.environment
+        guard !launched else { return }
+        launched = true
         guard let parts = environment["ORIV_BOARD_PAIR"]?.split(separator: "|"), parts.count == 2 else { return }
         let name = Host.current().localizedName ?? "Mac"
         do {
@@ -131,9 +137,22 @@ final class BoardModel {
     /// Runs while the app is open.
     func follow() async {
         while !Task.isCancelled {
-            if link != nil { await refresh() }
+            if link != nil, board.at == 0 || Self.someoneLooks { await refresh() }
             try? await Task.sleep(for: .seconds(throughCloud ? 12 : board.busy.isEmpty ? 6 : 2))
         }
+    }
+
+    /// A Mac that only passes messages on stays open all day. Without anyone at it, it asks for nothing, so the Board can rest.
+    static var someoneLooks: Bool {
+        #if os(macOS)
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES"] != nil { return true }
+        #endif
+        let anything = CGEventType(rawValue: ~0) ?? .mouseMoved
+        return NSApplication.shared.occlusionState.contains(.visible) && CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anything) < 180
+        #else
+        return true
+        #endif
     }
 
     func refresh() async {
@@ -147,7 +166,8 @@ final class BoardModel {
             try? data.write(to: cache, options: .atomic)
         } catch is CancellationError {
         } catch let error as BoardError {
-            problem = error.unpaired ? "This device was removed from the Board. Disconnect and pair it again." : error.text
+            if error.unpaired { disconnect() }
+            problem = error.unpaired ? "This device was removed from the Board. Connect it again with a new code." : error.text
         } catch let error as URLError where error.code == .cancelled {
         } catch {
             problem = "The Board's answer could not be read. The app or the Board may need an update."
@@ -215,6 +235,30 @@ final class BoardModel {
         struct Body: Encodable { var environment: String, thread: String, request: String, answers: [String: Answer] }
         guard let at = need.thread else { return }
         try await send("POST", "/v1/answer", Body(environment: at.environment, thread: at.thread, request: need.request, answers: answers))
+    }
+
+    /// Changes a task here at once, then on the Board.
+    func change(_ project: Project, _ action: String, _ item: WorkItem, state: String = "") {
+        board.needs.removeAll { $0.id == "task:\(item.id)" }
+        if let p = board.projects.firstIndex(where: { $0.id == project.id }) {
+            if action == "add" { board.projects[p].tasks.append(item) } else if let t = board.projects[p].tasks.firstIndex(where: { $0.id == item.id }) {
+                if action == "remove" { board.projects[p].tasks.remove(at: t) } else {
+                    board.projects[p].tasks[t].state = state
+                    board.projects[p].tasks[t].you = false
+                    board.projects[p].tasks[t].at = Date.now.timeIntervalSince1970 * 1000
+                }
+            }
+        }
+        let body = ["project": project.id, "action": action, "id": item.id, "text": action == "add" ? item.title : state]
+        Task { _ = await attempt { try await send("POST", "/v1/task", body) } }
+    }
+
+    /// Sends the task to the project's own chat, so no new thread is opened for it.
+    func handOver(_ item: WorkItem, in project: Project) {
+        Task {
+            let sent = await attempt { try await say(.board(project.id), "Please do this task now: \(item.title)", request: UUID().uuidString, agent: nil, fresh: false) }
+            if sent { change(project, "state", item, state: "doing") }
+        }
     }
 
     func devices() async throws -> [String] {

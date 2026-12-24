@@ -1,6 +1,6 @@
 //! GitHub, through the `gh` program the user is already signed in to. Read only.
 
-use crate::model::{Fact, Pull};
+use crate::model::{Fact, Pull, Shipped};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::process::Command;
@@ -21,6 +21,22 @@ pub fn open_pulls(repo: &str) -> Option<Vec<Pull>> {
         checks: checks(&p["statusCheckRollup"]).into(),
         draft: p["isDraft"].as_bool().unwrap_or_default(),
     }).collect())
+}
+
+/// Pull requests merged and releases published since `since` (a date), newest first.
+pub fn shipped(repo: &str, since: &str) -> Option<Vec<Shipped>> {
+    let merged = gh(&["pr", "list", "-R", repo, "--state", "merged", "--search", &format!("merged:>={since}"), "--limit", "40", "--json", "number,title,url,mergedAt"])?;
+    let releases = gh(&["release", "list", "-R", repo, "--exclude-drafts", "--limit", "10", "--json", "name,tagName,publishedAt"]).unwrap_or_default();
+    let time = |v: &Value| v.as_str().and_then(|s| s.parse::<jiff::Timestamp>().ok()).and_then(|t| u64::try_from(t.as_millisecond()).ok()).unwrap_or_default();
+    let from = format!("{since}T00:00:00Z").parse::<jiff::Timestamp>().ok().and_then(|t| u64::try_from(t.as_millisecond()).ok()).unwrap_or_default();
+    let word = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let mut list: Vec<Shipped> = merged.as_array()?.iter().map(|p| Shipped { kind: "pull".into(), title: word(&p["title"]), url: word(&p["url"]), at: time(&p["mergedAt"]) }).collect();
+    list.extend(releases.as_array().into_iter().flatten().filter_map(|r| {
+        let (tag, name, at) = (word(&r["tagName"]), word(&r["name"]), time(&r["publishedAt"]));
+        (at >= from).then(|| Shipped { kind: "release".into(), title: if name.is_empty() { tag.clone() } else { name }, url: format!("https://github.com/{repo}/releases/tag/{tag}"), at })
+    }));
+    list.sort_by_key(|s| std::cmp::Reverse(s.at));
+    Some(list)
 }
 
 fn checks(rollup: &Value) -> &'static str {

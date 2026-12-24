@@ -5,48 +5,51 @@ struct LibraryView: View {
     @Environment(BoardModel.self) private var model
     @State private var editing: Decision?
     @State private var stack: Stack?
+    #if os(macOS)
+    private let ticked = "Ticked"
+    #else
+    private let ticked = "Switched on"
+    #endif
 
     var body: some View {
         let library = model.board.library
-        Screen(title: "Library", lede: "Your usual choices. New projects start from these, and agents in T3 Code follow them.") {
+        Screen(title: "Your usual choices", lede: "New projects start from these, and the agents in T3 Code follow them.", width: 760) {
             ProblemBar()
-            SectionBox("How you work", note: "Ticked ones are chosen for new projects") {
+            SectionBox("How you work", note: "\(ticked) for new projects") {
                 Panel {
                     ForEach(library.decisions) { decision in
-                        HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.medium) {
-                            Toggle(isOn: Binding { decision.on } set: { on in change { $0.decisions = $0.decisions.map { d in var d = d; if d.id == decision.id { d.on = on }; return d } } }) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(decision.title).font(OrivType.headline).foregroundStyle(Look.ink)
-                                    Text(decision.text).font(OrivType.detail).foregroundStyle(Look.ink3)
-                                }
-                            }
+                        HStack(spacing: OrivSpacing.medium) {
                             #if os(macOS)
-                            .toggleStyle(.checkbox)
-                            #endif
+                            Toggle(isOn: chosen(decision)) { words(decision) }.toggleStyle(.checkbox)
                             Spacer(minLength: 0)
-                            Button("Edit", systemImage: "pencil") { editing = decision }.labelStyle(.iconOnly).buttonStyle(.borderless)
+                            Button("Edit") { editing = decision }.buttonStyle(.borderless)
+                            #else
+                            // The words open the editor and the switch only switches.
+                            Button { editing = decision } label: { words(decision).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }.buttonStyle(.plain).accessibilityHint("Edit")
+                            Toggle(decision.title, isOn: chosen(decision)).labelsHidden()
+                            #endif
                         }
                     }
                 }
             } trailing: {
-                Button("Add", systemImage: "plus") { editing = Decision(id: UUID().uuidString, title: "", text: "", on: true) }
+                Button("Add", systemImage: "plus") { editing = Decision(id: UUID().uuidString, title: "", text: "", on: true) }.buttonStyle(.glass)
             }
-            SectionBox("Tech stacks") {
+            SectionBox("Tools and technologies") {
                 ForEach(library.stacks) { item in
                     VStack(alignment: .leading, spacing: OrivSpacing.small) {
-                        HStack { Text(item.name).font(OrivType.headline).foregroundStyle(Look.ink); Spacer(); Button("Edit") { stack = item }.buttonStyle(.borderless) }
+                        HStack { Text(item.name).font(Look.name).foregroundStyle(Look.ink); Spacer(); Button("Edit") { stack = item }.buttonStyle(.borderless) }
                         FactsPanel(facts: item.parts)
                     }
                     .padding(.bottom, OrivSpacing.small)
                 }
             } trailing: {
-                Button("Add", systemImage: "plus") { stack = Stack(id: UUID().uuidString, name: "", parts: [Fact(name: "Language", value: "")]) }
+                Button("Add", systemImage: "plus") { stack = Stack(id: UUID().uuidString, name: "", parts: [Fact(name: "Language", value: "")]) }.buttonStyle(.glass)
             }
             SectionBox("Design systems") {
                 if library.designs.isEmpty { Panel { Text("None saved yet. Open a project, choose Design, and save its design for new projects.").foregroundStyle(Look.ink2) } }
                 ForEach(library.designs) { saved in
                     HStack {
-                        Text(saved.name).font(OrivType.headline).foregroundStyle(Look.ink)
+                        Text(saved.name).font(Look.name).foregroundStyle(Look.ink)
                         Spacer()
                         Button("Remove", role: .destructive) { change { $0.designs.removeAll { $0.id == saved.id } } }.buttonStyle(.borderless)
                     }
@@ -57,6 +60,17 @@ struct LibraryView: View {
         .navigationTitle("Library").toolbarTitleDisplayModeInline()
         .sheet(item: $editing) { DecisionEditor(decision: $0) }
         .sheet(item: $stack) { StackEditor(stack: $0) }
+    }
+
+    private func words(_ decision: Decision) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(decision.title).font(Look.name).foregroundStyle(Look.ink)
+            Text(decision.text).font(.subheadline).foregroundStyle(Look.ink3).multilineTextAlignment(.leading)
+        }
+    }
+
+    private func chosen(_ decision: Decision) -> Binding<Bool> {
+        Binding { decision.on } set: { on in change { $0.decisions = $0.decisions.map { d in var d = d; if d.id == decision.id { d.on = on }; return d } } }
     }
 
     private func change(_ edit: (inout Library) -> Void) {
@@ -71,6 +85,7 @@ struct EditorSheet<Content: View>: View {
     @Environment(\.dismiss) private var dismiss
     var title: String
     var action = "Save"
+    var tall = false
     var ready: Bool
     var remove: (() async -> Bool)?
     var save: () async -> Bool
@@ -90,7 +105,7 @@ struct EditorSheet<Content: View>: View {
             }
         }
         #if os(macOS)
-        .frame(width: 540, height: 560)
+        .frame(minWidth: 540, idealWidth: 580, minHeight: 480, idealHeight: tall ? 780 : 460)
         #endif
         .interactiveDismissDisabled(working)
     }
@@ -163,17 +178,31 @@ struct NewProjectView: View {
     @State private var new = NewProject()
     @State private var filled = false
 
+    #if os(macOS)
+    private func field(_ title: String, @ViewBuilder _ input: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: OrivSpacing.xs) {
+            Text(title).foregroundStyle(Look.ink)
+            input().labelsHidden().textFieldStyle(.roundedBorder)
+        }
+    }
+    #endif
+
     var body: some View {
         let library = model.board.library
-        EditorSheet(title: "New project", action: "Create", ready: !new.name.trimmingCharacters(in: .whitespaces).isEmpty) {
+        EditorSheet(title: "New project", action: "Create", tall: true, ready: !new.name.trimmingCharacters(in: .whitespaces).isEmpty) {
             await model.attempt { try await model.create(new) }
         } content: {
             Section {
-                TextField("Name", text: $new.name)
-                TextField("What is it for?", text: $new.goal, axis: .vertical).lineLimit(2...6)
+                #if os(macOS)
+                field("Name") { TextField("Name", text: $new.name, prompt: Text("Budget tracker")) }
+                field("What is it for?") { TextField("What is it for?", text: $new.goal, prompt: Text("One or two sentences"), axis: .vertical).lineLimit(2...6) }
+                #else
+                TextField("Name", text: $new.name, prompt: Text("Name, such as Budget tracker"))
+                TextField("What is it for?", text: $new.goal, prompt: Text("What is it for?"), axis: .vertical).lineLimit(2...6)
+                #endif
             }
             Section {
-                Picker("Tech stack", selection: $new.stack) {
+                Picker("Tools and technologies", selection: $new.stack) {
                     Text("Decide later").tag(Stack?.none)
                     ForEach(library.stacks) { Text($0.name).tag(Optional($0)) }
                 }
@@ -190,17 +219,17 @@ struct NewProjectView: View {
             } footer: {
                 if let stack = new.stack { Text(stack.parts.map(\.value).joined(separator: ", ")) }
             }
+            Section {
+                Toggle("Start building straight away", isOn: $new.start).disabled(new.goal.isEmpty)
+            } footer: {
+                Text("The Board creates the project in T3 Code and saves these choices in docs/project-setup.md. Claude Code, Codex and Antigravity read it when they start.")
+            }
             Section("How you work") {
                 ForEach(library.decisions) { decision in
                     Toggle(decision.title, isOn: Binding { new.decisions.contains(decision) } set: { on in
                         if on { new.decisions.append(decision) } else { new.decisions.removeAll { $0.id == decision.id } }
                     })
                 }
-            }
-            Section {
-                Toggle("Start building straight away", isOn: $new.start).disabled(new.goal.isEmpty)
-            } footer: {
-                Text("The Board creates the project in T3 Code and saves these choices in docs/project-setup.md. Claude Code, Codex and Antigravity read it when they start.")
             }
         }
         .onAppear {

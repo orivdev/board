@@ -3,79 +3,61 @@ import SwiftUI
 
 struct TodayView: View {
     @Environment(BoardModel.self) private var model
+    @State private var allNeeds = false
+    @State private var columns = 1
 
     private var heading: String {
-        let moving = model.board.projects.filter { ["running", "waiting"].contains($0.state) }.count
         let asks = model.board.needs.count
-        let words = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
-        func say(_ n: Int) -> String { n < words.count ? words[n] : "\(n)" }
-        let first = moving == 0 ? "Nothing is moving right now." : "\(say(moving)) \(moving == 1 ? "project is" : "projects are") moving."
-        return first + (asks == 0 ? " Nothing needs you." : " \(say(asks)) \(asks == 1 ? "thing needs" : "things need") you.")
+        let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
+        return asks == 0 ? "Nothing needs you" : "\(asks < words.count ? words[asks] : "\(asks)") \(asks == 1 ? "thing needs" : "things need") you"
     }
 
     var body: some View {
-        Screen(title: heading, lede: Date.now.formatted(date: .complete, time: .omitted)) {
+        let board = model.board
+        let start = Calendar.current.startOfDay(for: .now).timeIntervalSince1970 * 1000
+        let worked = board.projects.filter { p in p.spans.contains { $0.count == 2 && $0[1] >= start } || p.shipped.contains { $0.at >= start } }
+        let working = board.projects.filter { $0.state == "running" }, waiting = board.projects.filter { $0.state == "waiting" }
+        let idle = board.projects.filter { !$0.isMoving && $0.state != "quiet" }
+        let shipped = board.projects.flatMap { p in p.shipped.filter { $0.at >= start }.map { (p, $0) } }.sorted { $0.1.at > $1.1.at }
+        // A phone shows less of each, so the day is close to the top.
+        let most = columns == 0 ? 2 : 3
+        Screen(title: heading, lede: [(working.count, "working"), (waiting.count, "waiting"), (idle.count, "idle")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")) {
             ProblemBar()
-            if !model.board.needs.isEmpty {
-                SectionBox("Needs you") { Panel { ForEach(model.board.needs) { NeedRow(need: $0) } } }
-            }
-            let moving = model.board.projects.filter { ["running", "waiting"].contains($0.state) }
-            if !moving.isEmpty {
-                SectionBox("Moving now") { Panel { ForEach(moving) { ProjectRow(project: $0) } } }
-            }
-            if let layer = model.board.layer, !layer.jobs.isEmpty {
-                SectionBox("Heavy jobs", note: "Oriv Layer on \(layer.machine)") { LayerJobs(layer: layer) }
-            }
-            SectionBox("Latest updates") {
-                if model.board.updates.isEmpty {
-                    Panel { Text("Nothing has finished yet today.").foregroundStyle(Look.ink3) }
-                } else {
-                    Panel { ForEach(model.board.updates.prefix(12)) { UpdateRow(update: $0) } }
+            Columns {
+                if !board.needs.isEmpty {
+                    SectionBox("Needs you") {
+                        ForEach(board.needs.prefix(allNeeds ? 50 : most)) { NeedRow(need: $0).askCard() }
+                        if board.needs.count > most { Button(allNeeds ? "Show fewer" : "Show all \(board.needs.count)") { withAnimation(.snappy) { allNeeds.toggle() } }.buttonStyle(.glass) }
+                    }
                 }
+            } lead: {
+                if !worked.isEmpty { SectionBox("The day so far") { DayStrip(projects: worked) } trailing: { Freshness() } }
+            } main: {
+                if !working.isEmpty { SectionBox("Working now") { CardGrid(projects: working, columns: max(1, columns)) } }
+                if !waiting.isEmpty { SectionBox("Waiting", note: "For a background job or for an answer") { CardGrid(projects: waiting, columns: max(1, columns)) } }
+                if !idle.isEmpty { SectionBox("Idle") { Panel { ForEach(idle) { ProjectRow(project: $0) } } } }
+            } side: {
+                if !shipped.isEmpty { SectionBox("\(shipped.count) shipped today") { ShippedList(items: shipped, limit: 3) } }
             }
+            .onGeometryChange(for: Int.self) { $0.size.width > 900 ? 2 : $0.size.width > 500 ? 1 : 0 } action: { columns = $0 }
         }
         .refreshable { await model.refresh() }
-        .navigationTitle("Today").toolbarTitleDisplayModeInline()
+        .navigationTitle(Date.now.formatted(.dateTime.weekday(.wide).day().month(.wide))).toolbarTitleDisplayModeInline()
     }
 }
 
-extension View {
-    func toolbarTitleDisplayModeInline() -> some View {
-        #if os(iOS)
-        navigationBarTitleDisplayMode(.inline)
-        #else
-        self
-        #endif
-    }
-}
-
-struct UpdateRow: View {
+/// When the picture was last read.
+struct Freshness: View {
     @Environment(BoardModel.self) private var model
-    var update: Update
-
     var body: some View {
-        let project = model.project(update.project)
-        NavigationLink(value: Spot.project(update.project)) {
-            HStack(alignment: .top, spacing: OrivSpacing.medium) {
-                ProjectTile(name: project?.name ?? "?", size: 24)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(project?.name ?? "").font(OrivType.headline).foregroundStyle(Look.ink).lineLimit(1)
-                        Spacer(minLength: OrivSpacing.small)
-                        Ago(at: update.at)
-                    }
-                    Text(update.text).font(OrivType.body).foregroundStyle(Look.ink2).lineLimit(3).multilineTextAlignment(.leading)
-                }
-            }
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
+        if model.board.at > 0 { HStack(spacing: 3) { Text("Updated").font(.caption).foregroundStyle(Look.ink3); Ago(at: model.board.at) }.accessibilityElement(children: .combine) }
     }
 }
 
 struct NeedRow: View {
     @Environment(BoardModel.self) private var model
     var need: Need
+    var showsProject = true
     @State private var chosen: [String: Set<String>] = [:]
     @State private var typed: [String: String] = [:]
     @State private var sending = false
@@ -85,6 +67,7 @@ struct NeedRow: View {
         case "question": "questionmark.bubble"
         case "machine": "internaldrive"
         case "reply": "arrowshape.turn.up.left"
+        case "task": "checklist"
         case "connection": "link"
         default: "exclamationmark.triangle"
         }
@@ -92,12 +75,12 @@ struct NeedRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: OrivSpacing.medium) {
-            Image(systemName: symbol).foregroundStyle(Look.warn).frame(width: 28, height: 28).background(Look.warnSoft, in: .rect(cornerRadius: OrivRadius.badge)).accessibilityHidden(true)
+            Image(systemName: symbol).font(.title3).foregroundStyle(Look.warn).frame(width: 26).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: OrivSpacing.small) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(need.title).font(OrivType.headline).foregroundStyle(Look.ink)
-                    let name = model.project(need.project)?.name
-                    Text([name, need.detail].compactMap(\.self).joined(separator: ": ")).font(OrivType.detail).foregroundStyle(Look.ink3)
+                    if showsProject, let name = model.project(need.project)?.name { Text(name).font(.subheadline.weight(.medium)).foregroundStyle(Look.warn) }
+                    Text(need.title).font(Look.name).foregroundStyle(Look.ink)
+                    if !need.detail.isEmpty { Text(need.detail.prefix(1).uppercased() + need.detail.dropFirst()).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(6) }
                 }
                 ForEach(need.questions) { question($0) }
                 if need.kind == "question", !need.questions.isEmpty {
@@ -108,12 +91,19 @@ struct NeedRow: View {
                             sending = false
                         }
                     }
-                    .buttonStyle(MainButton()).disabled(sending || answers.count < need.questions.count)
+                    .mainButton().disabled(sending || answers.count < need.questions.count)
                 }
-                if let thread = need.thread, let session = model.project(need.project)?.sessions.first(where: { $0.at == thread }) {
-                    NavigationLink("Open the session", value: session).font(OrivType.detail)
+                let session = model.project(need.project)?.sessions.first { $0.at == need.thread }
+                if need.kind == "task", let project = model.project(need.project), let item = project.tasks.first(where: { need.id == "task:\($0.id)" }) {
+                    HStack {
+                        if let session { NavigationLink("Reply", value: session) } else if showsProject { NavigationLink("Open project", value: Spot.project(project.id)) }
+                        Button("Mark as done") { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } }
+                    }
+                    .buttonStyle(.glass)
+                } else if let session {
+                    NavigationLink(need.kind == "reply" ? "Reply" : "Open", value: session).buttonStyle(.glass)
                 } else if need.kind == "machine" {
-                    NavigationLink("See the machines", value: Spot.machines).font(OrivType.detail)
+                    NavigationLink("See machines", value: Spot.machines).buttonStyle(.glass)
                 }
             }
         }
@@ -136,7 +126,7 @@ struct NeedRow: View {
 
     @ViewBuilder private func question(_ question: Question) -> some View {
         VStack(alignment: .leading, spacing: OrivSpacing.small) {
-            Text(question.question).font(OrivType.body).foregroundStyle(Look.ink)
+            Text(question.question).font(.body).foregroundStyle(Look.ink)
             ForEach(question.options ?? [], id: \.self) { option in
                 let value = option.value ?? option.label
                 let on = chosen[question.id]?.contains(value) == true
@@ -151,8 +141,8 @@ struct NeedRow: View {
                     HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.small) {
                         Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Look.brand : Look.ink3).accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(option.label).font(OrivType.bodyEmphasized).foregroundStyle(Look.ink)
-                            if let more = option.description, !more.isEmpty { Text(more).font(OrivType.detail).foregroundStyle(Look.ink3) }
+                            Text(option.label).font(.body.weight(.semibold)).foregroundStyle(Look.ink)
+                            if let more = option.description, !more.isEmpty { Text(more).font(.subheadline).foregroundStyle(Look.ink3) }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
