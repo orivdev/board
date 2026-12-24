@@ -1,0 +1,112 @@
+name: OrivBoard
+options:
+  bundleIdPrefix: dev.oriv
+  deploymentTarget:
+    macOS: '26.0'
+    iOS: '26.0'
+  createIntermediateGroups: true
+packages:
+  OrivKit:
+    url: https://github.com/orivdev/kit
+    exactVersion: 0.4.0
+settings:
+  base:
+    SWIFT_VERSION: '6.0'
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: '0.1.0'
+    CURRENT_PROJECT_VERSION: '1'
+    # Set these when building for your own devices: DEVELOPMENT_TEAM=<team> CODE_SIGN_STYLE=Automatic
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ''
+    # Your own iCloud container turns on the iCloud link (see scripts/build-signed.sh).
+    ORIV_CLOUD_CONTAINER: ''
+    ENABLE_HARDENED_RUNTIME: YES
+    DEAD_CODE_STRIPPING: YES
+    GENERATE_INFOPLIST_FILE: YES
+    PRODUCT_BUNDLE_IDENTIFIER: dev.oriv.board
+    PRODUCT_NAME: Oriv Board
+    PRODUCT_MODULE_NAME: OrivBoard
+    INFOPLIST_KEY_CFBundleDisplayName: Oriv Board
+    INFOPLIST_KEY_NSHumanReadableCopyright: © 2026 Oriv. MIT License.
+    INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+targetTemplates:
+  App:
+    type: application
+    sources:
+    - path: App
+      excludes: [Resources/AppIcon.icon, '**/*.entitlements', '*.plist']
+    - path: App/Resources/AppIcon.icon
+      type: file
+      buildPhase: resources
+    dependencies:
+    - package: OrivKit
+      product: OrivDesign
+targets:
+  OrivBoard:
+    templates: [App]
+    platform: macOS
+    info:
+      path: App/Mac-Info.plist
+      properties: &info
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleURLTypes:
+        - CFBundleURLName: dev.oriv.board
+          CFBundleURLSchemes: [oriv-board]
+        OrivCloudContainer: "$(ORIV_CLOUD_CONTAINER)"
+        # A Board on this same Mac has no certificate; everything else must use https.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+    entitlements:
+      path: App/Mac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+  OrivBoardPhone:
+    templates: [App]
+    platform: iOS
+    info:
+      path: App/Phone-Info.plist
+      properties:
+        <<: *info
+        UILaunchScreen: {}
+        NSFaceIDUsageDescription: Oriv Board can start work on your machines, so it checks that it's you.
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: '1'
+  OrivBoardTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+    - target: OrivBoard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.oriv.board.tests
+        PRODUCT_NAME: OrivBoardTests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Oriv Board.app/Contents/MacOS/Oriv Board"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        PRODUCT_MODULE_NAME: OrivBoardTests
+  OrivBoardPhoneTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [PhoneTests]
+    dependencies:
+    - target: OrivBoardPhone
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.oriv.board.phonetests
+        PRODUCT_NAME: OrivBoardPhoneTests
+        PRODUCT_MODULE_NAME: OrivBoardPhoneTests
+        TEST_TARGET_NAME: OrivBoardPhone
+schemes:
+  OrivBoard:
+    build: { targets: { OrivBoard: all, OrivBoardTests: [test] } }
+    test: { targets: [OrivBoardTests] }
+  OrivBoardPhone:
+    build: { targets: { OrivBoardPhone: all, OrivBoardPhoneTests: [test] } }
+    test: { targets: [OrivBoardPhoneTests] }

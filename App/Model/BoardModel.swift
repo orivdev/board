@@ -1,0 +1,248 @@
+import Foundation
+import Observation
+import os
+#if os(macOS)
+import ServiceManagement
+#endif
+
+private let log = Logger(subsystem: "dev.oriv.board", category: "connection")
+
+@MainActor @Observable
+final class BoardModel {
+    enum Phase { case unpaired, connecting, ready }
+
+    private(set) var phase: Phase = .connecting
+    private(set) var board = Snapshot()
+    /// What went wrong last, in words; nil when the Board answers.
+    private(set) var problem: String?
+    private(set) var link: (any BoardLink)?
+    var notice: String?
+
+    private static let addressKey = "address"
+    private var cache: URL { URL.applicationSupportDirectory.appending(path: "board.json") }
+
+    init() {
+        #if DEBUG
+        if let sample = ProcessInfo.processInfo.environment["ORIV_BOARD_SAMPLE"], let data = FileManager.default.contents(atPath: sample), let board = try? JSONDecoder().decode(Snapshot.self, from: data) {
+            self.board = board
+            phase = .ready
+            return
+        }
+        #endif
+        if let data = try? Data(contentsOf: cache), let board = try? JSONDecoder().decode(Snapshot.self, from: data) { self.board = board }
+        connect()
+    }
+
+    var address: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }
+
+    /// What the address says when this device goes through iCloud.
+    static let cloud = "iCloud"
+    var throughCloud: Bool { address == Self.cloud }
+
+    private func connect() {
+        guard !address.isEmpty, let key = Keychain.read() else { phase = .unpaired; return }
+        if throughCloud { link = CloudLink(key: key) } else if let url = URL(string: address) { link = DirectLink(address: url, key: key) }
+        phase = link == nil ? .unpaired : board.at > 0 ? .ready : .connecting
+        startRelay()
+    }
+
+    func pairThroughCloud(code: String, name: String) async throws {
+        let key = try await CloudLink.pair(code: code, name: name)
+        try Keychain.save(key)
+        UserDefaults.standard.set(Self.cloud, forKey: Self.addressKey)
+        connect()
+        await refresh()
+    }
+
+    // MARK: Passing messages on for other devices
+
+    private(set) var relayProblem: String?
+    private var relayTask: Task<Void, Never>?
+    #if os(macOS)
+    private(set) var relay: CloudRelay?
+    #endif
+
+    var relaying: Bool {
+        get { access(keyPath: \.relaying); return UserDefaults.standard.bool(forKey: "relay") }
+        set {
+            withMutation(keyPath: \.relaying) { UserDefaults.standard.set(newValue, forKey: "relay") }
+            startRelay()
+            #if os(macOS)
+            // Passing messages on only helps while the app is open, so it opens again after a restart.
+            if newValue { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
+            #endif
+        }
+    }
+
+    private func startRelay() {
+        #if os(macOS)
+        relayTask?.cancel()
+        relayTask = nil
+        relay = nil
+        relayProblem = nil
+        guard relaying, !throughCloud, link != nil, Cloud.container != nil, let url = URL(string: address) else { return }
+        let relay = CloudRelay(address: url)
+        self.relay = relay
+        relayTask = Task { await relay.run { text in Task { @MainActor in self.relayProblem = text } } }
+        #endif
+    }
+
+    func pair(address: String, code: String, name: String) async throws {
+        var text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.contains("://") { text = (text.hasPrefix("127.") || text.hasPrefix("localhost") ? "http://" : "https://") + text }
+        guard let url = URL(string: text), url.host() != nil else { throw BoardError(text: "The address is not right") }
+        let key = try await DirectLink.pair(address: url, code: code, name: name)
+        try Keychain.save(key)
+        UserDefaults.standard.set(text, forKey: Self.addressKey)
+        connect()
+        await refresh()
+    }
+
+    #if os(macOS)
+    /// Connects a Mac nobody is sitting at, for example over SSH, in place of any earlier connection:
+    /// open --env ORIV_BOARD_PAIR="<address, or iCloud>|<code>" [--env ORIV_BOARD_RELAY=1] -a "Oriv Board"
+    func pairFromLaunch() async {
+        let environment = ProcessInfo.processInfo.environment
+        guard let parts = environment["ORIV_BOARD_PAIR"]?.split(separator: "|"), parts.count == 2 else { return }
+        let name = Host.current().localizedName ?? "Mac"
+        do {
+            if parts[0] == Self.cloud { try await pairThroughCloud(code: String(parts[1]), name: name) } else { try await pair(address: String(parts[0]), code: String(parts[1]), name: name) }
+            if environment["ORIV_BOARD_RELAY"] == "1" { relaying = true }
+            let started = ContinuousClock.now
+            await refresh()
+            log.notice("Connected \(self.throughCloud ? "through iCloud" : "directly", privacy: .public); \(self.board.projects.count) projects read in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])), privacy: .public)")
+        } catch {
+            log.error("Could not connect: \(error.localizedDescription, privacy: .public)")
+            notice = error.localizedDescription
+        }
+    }
+    #endif
+
+    func disconnect() {
+        Keychain.remove()
+        UserDefaults.standard.removeObject(forKey: Self.addressKey)
+        try? FileManager.default.removeItem(at: cache)
+        link = nil
+        startRelay()
+        board = Snapshot()
+        phase = .unpaired
+    }
+
+    /// Runs while the app is open.
+    func follow() async {
+        while !Task.isCancelled {
+            if link != nil { await refresh() }
+            try? await Task.sleep(for: .seconds(throughCloud ? 12 : board.busy.isEmpty ? 6 : 2))
+        }
+    }
+
+    func refresh() async {
+        guard let link else { return }
+        do {
+            let data = try await link.call("GET", "/v1/snapshot", body: nil)
+            board = try JSONDecoder().decode(Snapshot.self, from: data)
+            problem = board.problem.isEmpty ? nil : board.problem
+            phase = .ready
+            try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: cache, options: .atomic)
+        } catch is CancellationError {
+        } catch let error as BoardError {
+            problem = error.unpaired ? "This device was removed from the Board. Disconnect and pair it again." : error.text
+        } catch let error as URLError where error.code == .cancelled {
+        } catch {
+            problem = "The Board's answer could not be read. The app or the Board may need an update."
+        }
+    }
+
+    func project(_ id: String) -> Project? { board.projects.first { $0.id == id } }
+
+    // MARK: Asking the Board to do something
+
+    private func query(_ path: String, _ items: [String: String]) -> String {
+        var parts = URLComponents()
+        parts.path = path
+        parts.queryItems = items.map { URLQueryItem(name: $0.key, value: $0.value) }
+        // A plus sign means a space to the Board.
+        return (parts.string ?? path).replacingOccurrences(of: "+", with: "%2B")
+    }
+
+    private func send(_ method: String, _ path: String, _ body: some Encodable) async throws {
+        guard let link else { throw BoardError(text: "Not connected to the Board") }
+        _ = try await link.call(method, path, body: try JSONEncoder().encode(body))
+    }
+
+    /// For buttons: shows what went wrong instead of throwing.
+    func attempt(_ work: () async throws -> Void) async -> Bool {
+        do {
+            try await work()
+            await refresh()
+            return true
+        } catch {
+            notice = error.localizedDescription
+            return false
+        }
+    }
+
+    func chat(_ target: ChatTarget) async throws -> ChatView {
+        guard let link else { throw BoardError(text: "Not connected to the Board") }
+        let path = switch target {
+        case .board(let id): query("/v1/chat", ["with": id])
+        case .thread(let at): query("/v1/thread", ["environment": at.environment, "thread": at.thread])
+        }
+        return try JSONDecoder().decode(ChatView.self, from: try await link.call("GET", path, body: nil))
+    }
+
+    func say(_ target: ChatTarget, _ text: String, request: String, agent: Agent?, fresh: Bool) async throws {
+        struct Body: Encodable { var with = "", environment = "", thread = "", text: String, request: String, agent: Agent?, fresh: Bool }
+        switch target {
+        case .board(let id): try await send("POST", "/v1/chat", Body(with: id, text: text, request: request, agent: agent, fresh: fresh))
+        case .thread(let at): try await send("POST", "/v1/thread", Body(environment: at.environment, thread: at.thread, text: text, request: request, agent: nil, fresh: false))
+        }
+    }
+
+    enum Answer: Encodable {
+        case one(String), many([String])
+        func encode(to encoder: any Encoder) throws {
+            var box = encoder.singleValueContainer()
+            switch self {
+            case .one(let text): try box.encode(text)
+            case .many(let list): try box.encode(list)
+            }
+        }
+    }
+
+    func answer(_ need: Need, _ answers: [String: Answer]) async throws {
+        struct Body: Encodable { var environment: String, thread: String, request: String, answers: [String: Answer] }
+        guard let at = need.thread else { return }
+        try await send("POST", "/v1/answer", Body(environment: at.environment, thread: at.thread, request: need.request, answers: answers))
+    }
+
+    func devices() async throws -> [String] {
+        guard let link else { return [] }
+        return try JSONDecoder().decode([String].self, from: try await link.call("GET", "/v1/devices", body: nil))
+    }
+
+    /// A one-time code for another Mac or iPhone.
+    func newCode() async throws -> String {
+        guard let link else { throw BoardError(text: "Not connected to the Board") }
+        return try JSONDecoder().decode([String: String].self, from: try await link.call("POST", "/v1/code", body: Data("{}".utf8)))["code"] ?? ""
+    }
+
+    func forget(_ device: String) async throws { try await send("POST", "/v1/forget", ["with": device]) }
+
+    func summarise(_ project: Project) async throws { try await send("POST", "/v1/summary", ["project": project.id]) }
+    func readDesign(_ project: Project) async throws { try await send("POST", "/v1/design", ["project": project.id]) }
+    func create(_ project: NewProject) async throws { try await send("POST", "/v1/projects", project) }
+    func save(_ settings: BoardSettings) async throws { try await send("PUT", "/v1/settings", settings) }
+
+    func save(_ library: Library) async throws {
+        try await send("PUT", "/v1/library", library)
+        board.library = library
+    }
+}
+
+enum ChatTarget: Hashable {
+    /// "main", or a project's id.
+    case board(String)
+    case thread(ThreadRef)
+}
