@@ -19,7 +19,7 @@ struct ChiefNotesGroup: View {
                 }
                 if notes.count > 1 {
                     Button("Keep all in \(name)") { shownNotes = notes; confirming = true }
-                        .buttonStyle(.glass).disabled(keeping)
+                        .buttonStyle(.glass).disabled(keeping || !model.chiefEnabled)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, OrivSpacing.medium)
         } label: {
@@ -27,11 +27,12 @@ struct ChiefNotesGroup: View {
         }
         .solidCard()
         .confirmationDialog("Keep \(shownNotes.count) notes in \(name)?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Keep these notes", action: keepGroup)
+            Button("Keep these notes", action: keepGroup).disabled(!model.chiefEnabled)
         } message: { Text("The notes shown in this group will be saved together.") }
     }
 
     private func keepGroup() {
+        guard model.chiefEnabled else { return }
         keeping = true
         let shown = shownNotes
         Task {
@@ -63,7 +64,7 @@ private struct ChiefNoteRow: View {
                 Button("Edit") { editing = note }.accessibilityLabel("Edit note: \(note.text)")
                 Button("Remove", role: .destructive) { change(.note("remove", shown: note)) }
                     .accessibilityLabel("Remove note: \(note.text)")
-            }.disabled(changing)
+            }.disabled(changing || !model.chiefEnabled)
         }
         .sheet(item: $editing) { shown in
             ChiefMemoryEditor(title: "Edit note to check", text: shown.text, kind: shown.kind, until: shown.until) { text, kind, until in
@@ -73,7 +74,7 @@ private struct ChiefNoteRow: View {
     }
 
     private func change(_ command: ChiefCommand) {
-        guard !changing else { return }
+        guard !changing, model.chiefEnabled else { return }
         changing = true
         Task {
             _ = await model.attempt(refreshAfter: false) { try await model.reviewChiefNote(command) }
@@ -126,7 +127,7 @@ struct ChiefBrainView: View {
                     } else {
                         Panel { ForEach(entries) { entry in row(entry) } }
                     }
-                    Button("Add entry") { editor = Editor(scope: scope) }.buttonStyle(.glass).disabled(changing || loading)
+                    Button("Add entry") { editor = Editor(scope: scope) }.buttonStyle(.glass).disabled(changing || loading || !model.chiefEnabled)
                 }
             }
             .navigationTitle("What it knows").toolbarTitleDisplayModeInline()
@@ -144,7 +145,7 @@ struct ChiefBrainView: View {
                                 presenting: deleting) { entry in
                 Button("Remove entry", role: .destructive) {
                     Task { _ = await model.attempt(refreshAfter: false) { try await changeEntry(.note("remove", shown: entry)) } }
-                }
+                }.disabled(!model.chiefEnabled)
             } message: { entry in Text(verbatim: entry.text) }
         }
     }
@@ -163,7 +164,7 @@ struct ChiefBrainView: View {
             ChiefButtons {
                 Button("Edit") { editor = Editor(entry: entry, scope: entry.scope) }.accessibilityLabel("Edit entry: \(entry.text)")
                 Button("Remove", role: .destructive) { deleting = entry }.accessibilityLabel("Remove entry: \(entry.text)")
-            }.disabled(changing)
+            }.disabled(changing || !model.chiefEnabled)
         }
     }
 
@@ -186,6 +187,7 @@ struct ChiefBrainView: View {
     }
 
     private func changeEntry(_ command: ChiefCommand) async throws {
+        guard model.chiefEnabled else { throw BoardError(text: BoardError.chiefOff) }
         guard !changing else { return }
         changing = true
         defer { changing = false }
@@ -200,6 +202,7 @@ struct ChiefBrainView: View {
 }
 
 private struct ChiefMemoryEditor: View {
+    @Environment(BoardModel.self) private var model
     var title: String
     @State var text: String
     @State var kind: String
@@ -224,7 +227,7 @@ private struct ChiefMemoryEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save", action: commit).disabled(saving || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Save", action: commit).disabled(saving || !model.chiefEnabled || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }

@@ -25,6 +25,9 @@ const STATE: &str = "chief.json";
 const PICTURE: &str = "chief-picture.json";
 const SNAPSHOT_BYTES: usize = 60_000;
 const REST: u64 = 30 * MINUTE;
+const OFF: &str = "Switch on the Chief first";
+pub(crate) const UNCERTAIN_WRITE: &str = "The Board could not confirm that the Chief state was saved";
+const UPDATE_BOARD: &str = "Update the Board to use this";
 const CHANGED: &str = "This changed. Read it again.";
 const RUN_LOCK: &str = "chief-run.lock";
 
@@ -168,6 +171,8 @@ struct Run {
     batch: String,
     #[serde(default)]
     finished: bool,
+    #[serde(default)]
+    applied: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -201,7 +206,6 @@ struct State {
     events: Vec<Event>,
     runs: Vec<Run>,
     daily: BTreeMap<String, (usize, u64)>,
-    last_budget_day: String,
     monthly: BTreeMap<String, u64>,
     monthly_runs: BTreeMap<String, usize>,
     last_run: u64,
@@ -211,15 +215,18 @@ struct State {
     suggestions: Vec<reading::Suggestion>,
     notes: Vec<reading::Note>,
     removed_notes: BTreeMap<String, Vec<String>>,
-    lesson_evidence: BTreeMap<String, BTreeSet<String>>,
+    declined_at: BTreeMap<String, u64>,
+    removed_at: BTreeMap<String, u64>,
+    lesson_evidence: BTreeMap<String, Vec<String>>,
     findings: Vec<reading::Finding>,
     declined: BTreeMap<String, Vec<String>>,
     receipts: BTreeMap<String, Value>,
     receipt_at: BTreeMap<String, u64>,
     retired_receipts: BTreeSet<String>,
+    retired_at: BTreeMap<String, u64>,
+    lesson_at: BTreeMap<String, u64>,
     diary: Vec<brain::Diary>,
     last_problem: String,
-    last_ask: Value,
     recent_asks: Vec<Value>,
     learn_usage: BTreeMap<String, [u64; 2]>,
     learning: Option<learn::Report>,
@@ -255,8 +262,7 @@ impl State {
             keep
         });
         self.suggestions.retain(|s| s.decided_at == 0 || s.status.starts_with("mayHave") || now.saturating_sub(s.decided_at) < 60 * DAY);
-        self.brief_days.retain(|day| day >= &self.last_budget_day);
-        self.brief_attempts.retain(|day, _| day >= &self.last_budget_day && !self.brief_days.contains(day));
+
         self.recent_asks.truncate(10);
         self.events.retain(|e| e.kind == "ask" || now.saturating_sub(e.at) < 30 * DAY);
         self.findings.retain(|f| now.saturating_sub(f.at) < 30 * DAY);
@@ -264,10 +270,14 @@ impl State {
         self.receipts.retain(|key, receipt| {
             let keep = receipt["status"].as_str().is_some_and(|s| s.starts_with("mayHave"))
                 || now.saturating_sub(*self.receipt_at.entry(key.clone()).or_insert(now)) < 90 * DAY;
-            if !keep { self.retired_receipts.insert(key.clone()); }
+            if !keep {
+                self.retired_receipts.insert(key.clone());
+                self.retired_at.insert(key.clone(), self.receipt_at.get(key).copied().unwrap_or(now));
+            }
             keep
         });
         self.receipt_at.retain(|key, _| self.receipts.contains_key(key));
+        self.tidy();
         let pending: BTreeSet<_> = self.events.iter().map(|e| &e.key).collect();
         self.seen.retain(|key| {
             let at = *self.seen_at.entry(key.clone()).or_insert(now);
@@ -276,17 +286,40 @@ impl State {
         self.seen_at.retain(|key, _| self.seen.contains(key));
     }
 
+    fn tidy(&mut self) {
+        trim_oldest(&mut self.retired_receipts, &mut self.retired_at, 100_000);
+        reading::trim_filters(&mut self.declined, &mut self.declined_at);
+        reading::trim_filters(&mut self.removed_notes, &mut self.removed_at);
+        let mut lessons: BTreeSet<_> = self.lesson_evidence.keys().cloned().collect();
+        trim_oldest(&mut lessons, &mut self.lesson_at, 2_000);
+        self.lesson_evidence.retain(|id, keys| {
+            if keys.len() > 512 { keys.drain(..keys.len() - 512); }
+            lessons.contains(id)
+        });
+    }
+
     fn usage(&self, day: &str) -> (usize, u64) {
-        self.runs.iter().filter(|r| r.day == day && r.batch.is_empty())
-            .fold(self.daily.get(day).copied().unwrap_or_default(), |(count, cost), r| (count + 1, cost.saturating_add(r.cost)))
+        let archived = self.daily.range(day.to_owned()..).map(|(_, total)| *total)
+            .fold((0usize, 0u64), |(count, cost), (n, c)| (count.saturating_add(n), cost.saturating_add(c)));
+        self.runs.iter().filter(|r| r.day.as_str() >= day && r.batch.is_empty())
+            .fold(archived, |(count, cost), r| (count + 1, cost.saturating_add(r.cost)))
     }
 
     fn available(&self, settings: &Settings, day: &str) -> (usize, u64) {
-        let last = self.last_budget_day.as_str().max(self.daily.last_key_value().map_or("", |(day, _)| day))
-            .max(self.runs.iter().filter(|r| r.batch.is_empty()).map(|r| r.day.as_str()).max().unwrap_or_default());
-        if day < last { return (0, 0); }
         let (count, cost) = self.usage(day);
         ((settings.daily_runs as usize).saturating_sub(count), micros(settings.daily_dollars).saturating_sub(cost))
+    }
+
+    fn rest(&self, at: u64) -> u64 {
+        if self.rest_until > at.saturating_add(REST) { 0 } else { self.rest_until }
+    }
+
+    fn claim_events(&mut self, keys: &BTreeSet<String>) -> Result<(), String> {
+        if keys.iter().any(|key| !self.events.iter().any(|e| &e.key == key && e.attempts < 2)) {
+            return Err("An event is no longer waiting".into());
+        }
+        for e in self.events.iter_mut().filter(|e| keys.contains(&e.key)) { e.attempts += 1; }
+        Ok(())
     }
 
     fn event(&mut self, key: String, at: u64, kind: &str, project: &str, message: &str) {
@@ -309,10 +342,13 @@ impl State {
     fn recover_runs(&mut self, now: u64) {
         // Called only while holding the cross-process run lock.
         let mut interrupted = false;
+        let mut learning_interrupted = false;
         for run in self.runs.iter_mut().filter(|r| !r.finished) {
             run.finished = true;
             interrupted = true;
+            learning_interrupted |= !run.batch.is_empty();
         }
+        if learning_interrupted { learn::stop(self, "The Board stopped before applying a result."); }
         if interrupted {
             let closed = self.close_exhausted_events();
             self.rest_until = now.saturating_add(REST);
@@ -329,8 +365,33 @@ pub enum Delivery {
 
 #[derive(PartialEq)]
 struct ViewVersion {
-    files: [Option<(SystemTime, u64)>; 3],
+    files: [Option<FileVersion>; 3],
     tick: u64,
+}
+
+#[derive(PartialEq)]
+struct FileVersion {
+    modified: SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileVersion {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: metadata.modified().ok()?, size: metadata.len(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        })
+    }
 }
 
 pub struct Chief {
@@ -377,15 +438,35 @@ impl Chief {
     }
 
     fn change_state<T>(&self, only_when_on: bool, work: impl FnOnce(&mut State) -> Result<T, String>) -> Result<Option<T>, String> {
-        let lock = store::lock_file(&self.home, "chief-state.lock")?;
-        lock.lock().map_err(|_| "Could not lock the Chief state")?;
+        let _lock = self.lock_state()?;
         if only_when_on && !self.settings()?.on { return Ok(None); }
         let mut state = self.state()?;
         let result = work(&mut state)?;
-        store::save_in(&self.home, STATE, &state)?;
-        *self.cached_view.lock().unwrap() = None;
+        self.save_state(&state)?;
         Ok(Some(result))
     }
+
+    fn lock_state(&self) -> Result<fs::File, String> {
+        let lock = store::lock_file(&self.home, "chief-state.lock")?;
+        lock.lock().map_err(|_| "Could not lock the Chief state")?;
+        Ok(lock)
+    }
+
+    fn save_state(&self, state: &State) -> Result<(), String> {
+        store::save_in(&self.home, STATE, state).map_err(|_| UNCERTAIN_WRITE.to_owned())?;
+        *self.cached_view.lock().unwrap() = None;
+        Ok(())
+    }
+
+    fn require_on(&self) -> Result<(), String> {
+        if self.settings()?.on { Ok(()) } else { Err(OFF.into()) }
+    }
+
+    fn action<T>(&self, work: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
+        self.require_on()?;
+        self.change_when_on(work)?.ok_or_else(|| OFF.into())
+    }
+
 
     fn try_run_lock(&self) -> Result<Option<fs::File>, String> {
         let lock = store::lock_file(&self.home, RUN_LOCK)?;
@@ -403,10 +484,7 @@ impl Chief {
     pub fn view(&self) -> Value {
         let now = Zoned::now();
         let version = ViewVersion {
-            files: [STATE, "config.json", key::NAME].map(|name| {
-                let metadata = fs::metadata(self.home.join(name)).ok()?;
-                Some((metadata.modified().ok()?, metadata.len()))
-            }),
+            files: [STATE, "config.json", key::NAME].map(|name| FileVersion::read(&self.home.join(name))),
             tick: millis(&now) / MINUTE,
         };
         let mut cache = self.cached_view.lock().unwrap();
@@ -430,51 +508,65 @@ impl Chief {
         let busy = state.runs.iter().any(|r| !r.finished) || state.learning.as_ref().is_some_and(|r| r.status == "running" && state.learning_job.is_some());
         let paying = key::read(&self.home);
         let status = if !settings.on { "off" } else if busy { "working" }
-            else if millis(now) < state.rest_until { "resting" }
+            else if millis(now) < state.rest(millis(now)) { "resting" }
             else if slots == 0 || funds == 0 || micros(settings.run_dollars) == 0 { "limited" }
             else if watch::quiet(&settings, now) { "quiet" } else { "watching" };
         let sites: Vec<Value> = settings.sites.iter().map(|s| {
             let health = state.sites.get(&s.id()).cloned().unwrap_or_default();
             json!({ "project": s.project, "url": s.url, "about": s.about, "state": health.state, "checkedAt": health.checked_at })
         }).collect();
-        let last_ask = state.recent_asks.first().unwrap_or(&state.last_ask);
         let mut view = json!({
-            "on": settings.on, "state": status, "brief": state.brief,
+            "on": settings.on, "state": status, "brief": null,
             "suggestions": [], "notesToCheck": [], "findingsCount": state.findings.len(),
-            "omittedCount": 0,
-            "sites": sites, "runsToday": runs, "dollarsToday": dollars(cost), "dailyRuns": settings.daily_runs,
+            "omittedCount": 0, "revisionProtocol": 1,
+            "sites": [], "runsToday": runs, "dollarsToday": dollars(cost), "dailyRuns": settings.daily_runs,
             "dailyDollars": settings.daily_dollars, "runDollars": settings.run_dollars,
             "dollarsThisMonth": dollars(month_cost), "runsThisMonth": month_runs, "whoPays": if matches!(paying, Ok(Some(_))) { "key" } else { "plan" },
-            "lastProblem": paying.err().as_deref().unwrap_or(&state.last_problem), "nextWake": watch::next_wake(&settings, &state, now),
+            "lastProblem": limited(paying.err().as_deref().unwrap_or(&state.last_problem), 500), "nextWake": watch::next_wake(&settings, &state, now),
             "nextBrief": watch::next_brief(&settings, &state, now),
             "learning": state.learning, "learningQueued": state.learning_job.as_ref().map(|job| &job.id),
-            "lastAsk": last_ask, "recentAsks": [],
+            "recentAsks": [],
         });
-        shorten_evidence(&mut view);
+        // Reserve the small envelope so status and controls are always available.
+        let mut remaining = SNAPSHOT_BYTES.saturating_sub(view.to_string().len() + 32);
         let mut omitted = 0;
-        // Sites are editable from settings. Keep the compact current brief and status first.
-        while view.to_string().len() > SNAPSHOT_BYTES - 100 {
-            if view["sites"].as_array_mut().and_then(Vec::pop).is_some() { omitted += 1; }
-            else if !view["brief"].is_null() { view["brief"] = Value::Null; omitted += 1; }
-            else if !view["lastAsk"].is_null() { view["lastAsk"] = Value::Null; omitted += 1; }
-            else { return Err("The Chief snapshot was too large".into()); }
+        for suggestion in pending_suggestions(&state) {
+            if !pack(&mut view, "suggestions", with_revision(suggestion, suggestion.revision()), &mut remaining) { omitted += 1; }
         }
-        let mut used = view.to_string().len() + 100;
-        let suggestions = state.suggestions.iter().rev().filter(|s| s.status == "waiting" || s.status.starts_with("mayHave"))
-            .map(|s| (s.created_at.max(s.decided_at), "suggestions", with_revision(s, s.revision())));
-        let notes = state.notes.iter().rev().map(|n| (n.created_at, "notesToCheck", with_revision(n, n.revision())));
-        let asks = state.recent_asks.into_iter().map(|a| (a["at"].as_u64().unwrap_or_default(), "recentAsks", a));
-        let mut items: Vec<_> = suggestions.chain(notes).chain(asks).collect();
-        items.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
-        for (_, key, mut value) in items {
+        if let Some(brief) = &state.brief {
+            let mut value = json!(brief);
             shorten_evidence(&mut value);
-            let bytes = value.to_string().len() + 1;
-            if used + bytes > SNAPSHOT_BYTES { omitted += 1; continue; }
-            used += bytes;
-            view[key].as_array_mut().unwrap().push(value);
+            if value.to_string().len() > remaining { strip_evidence(&mut value); }
+            let size = value.to_string().len();
+            if size <= remaining { remaining -= size; view["brief"] = value; }
         }
+        for note in pending_notes(&state) {
+            if !pack(&mut view, "notesToCheck", with_revision(note, note.revision()), &mut remaining) { omitted += 1; }
+        }
+        for mut answer in state.recent_asks {
+            if let Some(question) = answer["question"].as_str().and_then(reading::clean_question) {
+                answer["question"] = json!(question);
+                pack(&mut view, "recentAsks", answer, &mut remaining);
+            }
+        }
+        for site in sites { pack(&mut view, "sites", site, &mut remaining); }
         view["omittedCount"] = json!(omitted);
         Ok(view)
+    }
+
+    fn pending(&self, offset: usize) -> Result<Value, String> {
+        let state = self.state()?;
+        let items = pending_suggestions(&state).into_iter().map(|s| ("suggestions", with_revision(s, s.revision())))
+            .chain(pending_notes(&state).into_iter().map(|n| ("notesToCheck", with_revision(n, n.revision()))));
+        let mut page = json!({ "suggestions": [], "notesToCheck": [], "nextOffset": null });
+        let mut remaining = SNAPSHOT_BYTES - 100;
+        for (index, (key, item)) in items.enumerate().skip(offset) {
+            if !pack(&mut page, key, item, &mut remaining) {
+                page["nextOffset"] = json!(index);
+                break;
+            }
+        }
+        Ok(page)
     }
 
     pub fn observe(&self, picture: &Picture) -> Result<(), String> {
@@ -493,8 +585,20 @@ impl Chief {
 
     pub fn probe(&self) -> Result<(), String> { sites::probe(self, &Zoned::now()) }
 
+    fn stop_learning_if_off(&self) -> Result<(), String> {
+        if self.is_on() || self.state()?.learning_job.is_none() { return Ok(()); }
+        let _lock = self.lock_state()?;
+        if self.settings()?.on { return Ok(()); }
+        let mut state = self.state()?;
+        if state.learning_job.is_some() {
+            learn::stop(&mut state, "The Chief was switched off.");
+            self.save_state(&state)?;
+        }
+        Ok(())
+    }
+
     pub fn work(&self) -> Result<(), String> {
-        if !self.settings()?.on { return Ok(()); }
+        if !self.settings()?.on { return self.stop_learning_if_off(); }
         let Some(lock) = self.try_run_lock()? else { return Ok(()) };
         let runner = |home: &Path, call: agents::ChiefCall<'_>| agents::chief_guarded(home, call, &lock);
         if !self.settings()?.on { return Ok(()); }
@@ -502,7 +606,7 @@ impl Chief {
         let now = Zoned::now();
         self.recover(&now)?;
         let state = self.state()?;
-        if let Some(job) = state.learning_job && millis(&now) >= state.rest_until {
+        if millis(&now) >= state.rest(millis(&now)) && let Some(job) = state.learning_job {
             return learn::run(self, &picture, job, &runner);
         }
         self.wake(&picture, &Zoned::now, false, &runner).map(|_| ())
@@ -533,7 +637,7 @@ impl Chief {
             let at = millis(now);
             let day = now.date().to_string();
             state.prune(at);
-            if at < state.rest_until { return Err("The Chief is waiting after a failed run".into()); }
+            if at < state.rest(at) { return Err("The Chief is waiting after a failed run".into()); }
             let mut cost = micros(settings.run_dollars).min(cap);
             if batch.is_empty() {
                 let (slots, funds) = state.available(&settings, &day);
@@ -546,9 +650,9 @@ impl Chief {
             }
             if cost == 0 { return Err("The Chief's budget has been reached".into()); }
             prepare(state)?;
-            let run = Run { id: random_hex(12), at, day, kind: kind.into(), cost, batch: batch.into(), finished: false };
+            let run = Run { id: random_hex(12), at, day, kind: kind.into(), cost, batch: batch.into(), finished: false, applied: false };
             state.runs.push(run.clone());
-            if batch.is_empty() { state.last_run = at; state.last_budget_day.clone_from(&run.day); }
+            if batch.is_empty() { state.last_run = at; }
             Ok(run)
         })
     }
@@ -559,7 +663,9 @@ impl Chief {
             let record = state.runs.iter_mut().find(|r| r.id == run.id).ok_or("The run is missing from the ledger")?;
             record.cost = cost.filter(|c| c.is_finite() && *c >= 0.0)
                 .map_or(run.cost, |c| (c * DOLLAR).ceil() as u64);
+            if record.finished { return Ok(()); }
             record.finished = true;
+            record.applied = failed.is_none();
             state.last_problem = limited(&learn::redact(failed.unwrap_or_default()), 350);
             if failed.is_some() {
                 state.rest_until = millis(now).saturating_add(REST);
@@ -567,6 +673,7 @@ impl Chief {
                     state.last_problem.push_str(" An event was closed after two attempts.");
                 }
             } else { apply(state); }
+            if !run.batch.is_empty() { learn::record_progress(state, &run.batch); }
             Ok(())
         }).map(|_| ())
     }
@@ -588,6 +695,52 @@ impl Chief {
         state.receipts.insert(key, reply.clone());
         reply
     }
+}
+
+fn pending_suggestions(state: &State) -> Vec<&reading::Suggestion> {
+    let mut items: Vec<_> = state.suggestions.iter().rev()
+        .filter(|s| s.status == "waiting" || s.status.starts_with("mayHave")).collect();
+    items.sort_by_key(|s| std::cmp::Reverse(s.created_at.max(s.decided_at)));
+    items
+}
+
+fn pending_notes(state: &State) -> Vec<&reading::Note> {
+    let mut notes: Vec<_> = state.notes.iter().rev().collect();
+    notes.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+    notes
+}
+
+fn pack(view: &mut Value, key: &str, mut item: Value, remaining: &mut usize) -> bool {
+    shorten_evidence(&mut item);
+    let mut bytes = item.to_string().len() + 1;
+    if bytes > *remaining && matches!(key, "suggestions" | "notesToCheck") {
+        strip_evidence(&mut item);
+        bytes = item.to_string().len() + 1;
+    }
+    if bytes > *remaining { return false; }
+    *remaining -= bytes;
+    view[key].as_array_mut().unwrap().push(item);
+    true
+}
+
+fn strip_evidence(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(strip_evidence),
+        Value::Object(fields) => {
+            fields.remove("evidence");
+            fields.values_mut().for_each(strip_evidence);
+        }
+        _ => (),
+    }
+}
+
+fn trim_oldest(keys: &mut BTreeSet<String>, times: &mut BTreeMap<String, u64>, max: usize) {
+    if keys.len() > max {
+        let mut order: Vec<_> = keys.iter().map(|key| (times.get(key).copied().unwrap_or_default(), key.clone())).collect();
+        order.sort_unstable();
+        for (_, key) in order.into_iter().take(keys.len() - max) { keys.remove(&key); }
+    }
+    times.retain(|id, _| keys.contains(id));
 }
 
 fn shorten_evidence(value: &mut Value) {
@@ -615,7 +768,8 @@ fn digest(parts: &[&str]) -> String {
 fn revision(parts: &[&str]) -> String { digest(parts)[..24].to_owned() }
 
 fn check_revision(supplied: &str, current: &str) -> Result<(), String> {
-    if supplied == current { Ok(()) } else { Err(CHANGED.into()) }
+    if supplied.is_empty() { Err(UPDATE_BOARD.into()) }
+    else if supplied == current { Ok(()) } else { Err(CHANGED.into()) }
 }
 
 fn with_revision(item: &impl Serialize, revision: String) -> Value {

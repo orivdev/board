@@ -230,11 +230,6 @@ pub(super) fn valid_entry(text: &str, kind: &str, until: &str) -> bool {
 }
 
 impl Chief {
-    pub(super) fn write_diary(&self) -> Result<(), String> {
-        if self.state()?.diary.is_empty() { return Ok(()); }
-        self.change(|state| self.save_diary(state))
-    }
-
     pub(super) fn flush_diary_if_on(&self) -> Result<(), String> {
         if self.is_on() && !self.state()?.diary.is_empty() { self.change_when_on(|state| self.save_diary(state))?; }
         Ok(())

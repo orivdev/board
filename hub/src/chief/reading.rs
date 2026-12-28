@@ -311,8 +311,15 @@ impl Material {
 }
 
 pub(super) fn valid_question(text: &str) -> bool {
-    !text.trim().is_empty() && !text.chars().any(char::is_control) && text.chars().count() <= 1_500
+    !text.trim().is_empty() && !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) && text.chars().count() <= 1_500
         && serde_json::to_string(text).is_ok_and(|encoded| encoded.len() <= 3_200)
+}
+
+pub(super) fn clean_question(text: &str) -> Option<String> {
+    if !valid_question(text) { return None; }
+    let cleaned = learn::redact_lines(text);
+    let cleaned = cleaned.trim();
+    (valid_question(cleaned) && !cleaned.contains("[redacted]")).then(|| cleaned.to_owned())
 }
 
 fn output_text(s: &str, limit: usize) -> Option<String> {
@@ -339,14 +346,50 @@ pub(super) fn similar(a: &str, b: &str) -> bool {
     !a.is_empty() && (a == b || (common >= 2 && 5 * common >= 3 * a.union(&b).count()))
 }
 
-pub(super) fn suppress(filters: &mut BTreeMap<String, Vec<String>>, scope: &str, text: &str) {
+fn filter_key(scope: &str, text: &str) -> String { super::digest(&[scope, text]) }
+
+pub(super) fn suppress(filters: &mut BTreeMap<String, Vec<String>>, times: &mut BTreeMap<String, u64>, scope: &str, text: &str) {
     let stored = filters.entry(scope.to_owned()).or_default();
     let canonical = |text: &str| {
         let compact = words(text).into_iter().collect::<Vec<_>>().join(" ");
         if compact.is_empty() { text.trim().to_lowercase() } else { compact }
     };
     let new = canonical(text);
-    if !new.is_empty() && !stored.iter().any(|old| canonical(old) == new) { stored.push(new); }
+    if !new.is_empty() && !stored.iter().any(|old| canonical(old) == new) {
+        times.insert(filter_key(scope, &new), crate::now_ms());
+        stored.push(new);
+    }
+    trim_filters(filters, times);
+}
+
+pub(super) fn trim_filters(filters: &mut BTreeMap<String, Vec<String>>, times: &mut BTreeMap<String, u64>) {
+    const MAX_PER_SCOPE: usize = 1_000;
+    const MAX_TOTAL: usize = 20_000;
+    for (scope, values) in filters.iter_mut() {
+        if values.len() > MAX_PER_SCOPE {
+            for removed in values.drain(..values.len() - MAX_PER_SCOPE) { times.remove(&filter_key(scope, &removed)); }
+        }
+    }
+    let count = filters.values().map(Vec::len).sum::<usize>();
+    if count > MAX_TOTAL {
+        let mut order: Vec<_> = filters.iter().flat_map(|(scope, values)| values.iter().enumerate().map(|(index, text)| {
+            (times.get(&filter_key(scope, text)).copied().unwrap_or_default(), index, scope.clone())
+        })).collect();
+        order.sort_unstable();
+        let mut remove: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for (_, index, scope) in order.into_iter().take(count - MAX_TOTAL) { remove.entry(scope).or_default().insert(index); }
+        for (scope, indices) in remove {
+            let values = filters.get_mut(&scope).expect("scope tracked while trimming");
+            let mut index = 0;
+            values.retain(|text| {
+                let keep = !indices.contains(&index);
+                if !keep { times.remove(&filter_key(&scope, text)); }
+                index += 1;
+                keep
+            });
+        }
+    }
+    filters.retain(|_, values| !values.is_empty());
 }
 
 fn suggestion(material: &Material, picture: &Picture, idea: Idea, at: u64) -> Option<Suggestion> {
@@ -448,8 +491,14 @@ impl Chief {
         let now = clock();
         let settings = self.settings()?;
         if !settings.on { return if manual { Err("Switch on the Chief first".into()) } else { Ok(None) }; }
-        let state = self.state()?;
-        let mut state = state;
+        let mut state = self.state()?;
+        if state.events.iter().any(|e| e.attempts >= 2) {
+            self.change_when_on(|state| {
+                if state.close_exhausted_events() { state.last_problem = "An event was closed after two attempts.".into(); }
+                Ok(())
+            })?;
+            state = self.state()?;
+        }
         if state.last_picture == watch::signature(picture) && state.events.iter().any(|e| e.kind == "think") {
             self.change_when_on(|state| {
                 if state.last_picture == watch::signature(picture) { state.events.retain(|e| e.kind != "think"); }
@@ -473,7 +522,7 @@ impl Chief {
         let ask = matches!(wake, watch::Wake::Ask);
         let active_thinks: Vec<Event> = state.events.iter().filter(|e| e.kind == "think" && e.key.starts_with(&format!("think:{day}:"))
             && e.at.saturating_add(10 * MINUTE) <= millis(&now)).cloned().collect();
-        if think && !active_thinks.iter().any(|e| e.web_done) {
+        if think && !active_thinks.iter().any(|e| e.web_done || e.attempts > 0) {
             let sites: Vec<&Site> = settings.sites.iter().filter(|s| picture.project(&s.project).is_some()).collect();
             if !sites.is_empty() {
                 // Always leave a slot and part of the day's budget for the private check.
@@ -491,7 +540,7 @@ impl Chief {
         if !settings.on || (!ask && watch::quiet(&settings, &now)) || ((brief || think) && now.date().to_string() != day) {
             return Ok(None);
         }
-        let state = self.state()?;
+        let mut state = self.state()?;
         let current;
         let picture = if think {
             current = crate::store::read_in::<Picture>(&self.home, PICTURE)?;
@@ -504,15 +553,19 @@ impl Chief {
             })?;
             return Ok(None);
         }
-        let question = ask.then(|| state.events.iter().find(|e| e.kind == "ask")).flatten();
-        if let Some(bad) = question.filter(|q| !valid_question(&q.text) || q.text == "[redacted]") {
-            self.change_when_on(|state| {
-                state.events.retain(|e| e.key != bad.key);
-                state.last_problem = "The question was closed because it could not be included.".into();
-                Ok(())
-            })?;
-            return Ok(None);
+        if let Some(index) = ask.then(|| state.events.iter().position(|e| e.kind == "ask")).flatten() {
+            let question = &mut state.events[index];
+            let Some(cleaned) = clean_question(&question.text) else {
+                self.change_when_on(|state| {
+                    state.events.retain(|e| e.key != question.key);
+                    state.last_problem = "The question was closed because it could not be included.".into();
+                    Ok(())
+                })?;
+                return Ok(None);
+            };
+            question.text = cleaned;
         }
+        let question = ask.then(|| state.events.iter().find(|e| e.kind == "ask")).flatten();
         let material = Material::collect(self, &state, picture, &now, ask)?;
         let sent = event_keys(&material, &state.events, &now, brief, think, ask);
         let missing: BTreeSet<_> = state.events.iter()
@@ -529,8 +582,7 @@ impl Chief {
             return Ok(None);
         }
         if !brief && (sent.is_empty() || (ask && question.is_none())) { return Ok(None); }
-        let role = brain::read_role(&self.home)?;
-        let prompt = private_prompt(&role, &material, brief, ask);
+        let mut role = String::new();
         let kind = if brief { "brief" } else if ask { "ask" } else if think { "think" } else { "check" };
         let reservation = self.begin(&now, kind, "", u64::MAX, |state| {
             if brief { state.begin_brief(&day)?; }
@@ -541,7 +593,15 @@ impl Chief {
                     return Err(THINK_PASSED.into());
                 }
             }
-            for event in state.events.iter_mut().filter(|e| sent.contains(&e.key)) { event.attempts += 1; }
+            if let Some(question) = question {
+                let stored = state.events.iter_mut().find(|e| e.key == question.key).ok_or("An event is no longer waiting")?;
+                if clean_question(&stored.text).as_deref() != Some(question.text.as_str()) {
+                    return Err("The question changed before it could be used".into());
+                }
+                stored.text.clone_from(&question.text);
+            }
+            state.claim_events(&sent)?;
+            role = brain::read_role(&self.home)?;
             Ok(())
         });
         let run = match reservation {
@@ -549,6 +609,7 @@ impl Chief {
             result => result?,
         };
         let model = if brief { &settings.brief_model } else { &settings.check_model };
+        let prompt = private_prompt(&role, &material, brief, ask);
         let reply = runner(&self.home, agents::ChiefCall { model, prompt: &prompt, schema: PRIVATE_SCHEMA, dollars: dollars(run.cost), tools: agents::Tools::None });
         let completed = clock();
         let failed = reply.output.as_ref().err().map(String::as_str).or_else(|| {
@@ -593,10 +654,10 @@ impl Chief {
                 || !state.events.iter().any(|e| events.iter().any(|old| old.key == e.key)) {
                 return Err(THINK_PASSED.into());
             }
+            let keys = events.iter().map(|event| event.key.clone()).collect();
+            state.claim_events(&keys)?;
             state.used_sites = state.used_sites.wrapping_add(1);
-            for e in &mut state.events {
-                if events.iter().any(|old| old.key == e.key) { e.web_done = true; e.attempts += 1; }
-            }
+            for e in state.events.iter_mut().filter(|e| keys.contains(&e.key)) { e.web_done = true; }
             Ok(())
         });
         let run = match reservation {
@@ -752,7 +813,7 @@ mod priority_tests {
         store::write(&dir.path().join("brain"), "lessons.md", b"- Retry broken imports after checking the report. <!-- id:lesson kind:lesson from:\"owner\" at:2026-01-01 until: repeats:0 -->\n").unwrap();
         let mut state = State::default();
         state.removed_notes.insert("you".into(), vec!["Use green labels.".into()]);
-        state.lesson_evidence.insert("lesson".into(), BTreeSet::from(["previous".into()]));
+        state.lesson_evidence.insert("lesson".into(), vec!["previous".into()]);
         let note = |scope: &str, kind: &str, text: &str, key: &str| Note::learned(scope.into(), kind.into(), text.into(),
             vec![(1, "fixture".into(), "quoted source".into(), key.into())]);
         add_note(&mut state, dir.path(), note("you", "preference", "Use green labels", "new"));

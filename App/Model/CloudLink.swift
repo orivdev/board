@@ -61,7 +61,7 @@ struct CloudLink: BoardLink {
             Task { try? await database.deleteRecord(withID: answer) }
             let status = record.encryptedValues["status"] as Int? ?? 0
             let data = try Cloud.unpack(record.encryptedValues["body"] as Data? ?? Data())
-            guard status == 200 else { throw BoardError.fromRelay(status: status, body: data) }
+            guard status == 200 else { throw BoardError.fromRelay(status: status, body: data, outcome: record.encryptedValues["outcome"] as String?) }
             return data
         }
         _ = try? await database.deleteRecord(withID: request.recordID)
@@ -160,6 +160,7 @@ actor CloudRelay {
         let id = request.recordID.recordName.replacingOccurrences(of: "request-", with: "")
         let reply = CKRecord(recordType: Cloud.reply, recordID: CKRecord.ID(recordName: "reply-\(id)", zoneID: Cloud.zone.zoneID))
         var status = 200, data = Data()
+        var outcome: ChiefOutcome?
         do {
             guard let method = values["method"] as String?, let path = values["path"] as String?, path.hasPrefix("/v1/") else { throw BoardError(text: "The request could not be read", status: 400) }
             try ChiefKeyRoute.allowRelay(path)
@@ -169,13 +170,15 @@ actor CloudRelay {
             data = try await DirectLink(address: address, key: values["key"] as String? ?? "", relayed: true).call(method, path, body: body.isEmpty ? nil : body)
         } catch {
             status = Self.relayStatus(for: error)
+            outcome = (error as? BoardError)?.outcome
             data = Data(error.localizedDescription.utf8)
         }
         do {
             var packed = try Cloud.pack(data)
             // CloudKit takes at most 1 MB in one record.
-            if packed.count > 900_000 { status = BoardError.unclearStatus; packed = try Cloud.pack(Data("That answer is too long to send through iCloud".utf8)) }
+            if packed.count > 900_000 { status = BoardError.unclearStatus; outcome = nil; packed = try Cloud.pack(Data("That answer is too long to send through iCloud".utf8)) }
             reply.encryptedValues["status"] = status
+            if let outcome { reply.encryptedValues["outcome"] = outcome.rawValue }
             reply.encryptedValues["body"] = packed
             _ = try await database.save(reply)
         } catch { return }

@@ -185,7 +185,8 @@ impl Hub {
         self.every(20, 60, |hub| {
             if hub.live.lock().unwrap().at > 0 { hub.refresh_summaries(); }
         });
-        self.every(60, 60, |hub| { if hub.chief.is_on() { let _ = hub.chief.observe(&hub.chief_picture()); } });
+        self.every(60, 60, |hub| { if hub.chief.is_on() { let _ = hub.chief.observe(&hub.chief_picture()); }
+            else { let _ = hub.chief.remove_picture_if_off(); } });
         self.every(60, 60, |hub| { let _ = hub.chief.probe(); });
         self.every(10, 10, |hub| {
             if let Err(problem) = hub.chief.work() { hub.chief.report_problem(&problem); }

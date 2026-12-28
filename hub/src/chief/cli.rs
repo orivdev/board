@@ -67,7 +67,11 @@ impl Drop for TerminalMode {
 
 fn learn(chief: &Chief) -> Result<(), String> {
     if !chief.settings()?.on { return Err("Switch on the Chief first".into()); }
-    let scan = learn::scan()?;
+    let scan = {
+        let _lock = chief.lock_state()?;
+        chief.require_on()?;
+        learn::scan()?
+    };
     let groups = scan["folders"].as_array().ok_or("No history was found")?;
     let groups: Vec<_> = groups.iter().filter(|g| g["messages"].as_u64().unwrap_or_default() > 0).collect();
     if groups.is_empty() { return Err("No supported interactive history was found".into()); }
@@ -96,7 +100,7 @@ fn learn(chief: &Chief) -> Result<(), String> {
     let lock = chief.locked_run()?;
     let now = Zoned::now();
     chief.recover(&now)?;
-    if super::millis(&now) < chief.state()?.rest_until {
+    if super::millis(&now) < chief.state()?.rest(super::millis(&now)) {
         return Err("Learning can start after the wait from a failed run".into());
     }
     let picture = store::read_in(&chief.home, PICTURE)?;

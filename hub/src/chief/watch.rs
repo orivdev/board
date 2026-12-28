@@ -153,14 +153,14 @@ pub(super) enum Wake {
 
 pub(super) fn due(settings: &Settings, state: &State, now: &Zoned, manual_brief: bool) -> Option<Wake> {
     let at = millis(now);
-    if state.rest_until > at { return None; }
+    if state.rest(at) > at { return None; }
     if !manual_brief && state.events.iter().any(|e| e.kind == "ask") { return Some(Wake::Ask); }
     if quiet(settings, now) { return None; }
     let day = now.date().to_string();
     if state.can_brief(&day) && (manual_brief || now.time() >= time(&settings.brief_at)) {
         return Some(Wake::Brief);
     }
-    if manual_brief || state.last_run.saturating_add(BETWEEN) > at { return None; }
+    if manual_brief || state.last_run <= at && state.last_run.saturating_add(BETWEEN) > at { return None; }
     let settled = |e: &Event| e.at.saturating_add(COLLECT) <= at;
     if state.events.iter().any(|e| e.kind == "think" && e.key.starts_with(&format!("think:{day}:")) && settled(e)) {
         Some(Wake::Think)
@@ -172,7 +172,7 @@ pub(super) fn due(settings: &Settings, state: &State, now: &Zoned, manual_brief:
 pub(super) fn next_brief(settings: &Settings, state: &State, now: &Zoned) -> Option<u64> {
     if !settings.on || settings.daily_runs == 0 || micros(settings.daily_dollars.min(settings.run_dollars)) == 0 { return None; }
     let zone = now.time_zone();
-    let earliest = millis(now).max(state.rest_until);
+    let earliest = millis(now).max(state.rest(millis(now)));
     let mut date = zone.to_datetime(Timestamp::from_millisecond(earliest.try_into().ok()?).ok()?).date();
     let today = now.date();
     let (slots, funds) = state.available(settings, &today.to_string());
@@ -195,13 +195,14 @@ pub(super) fn next_wake(settings: &Settings, state: &State, now: &Zoned) -> Opti
     let tomorrow = day.tomorrow().ok()?;
     let zone = now.time_zone();
     let (slots, funds) = state.available(settings, &day.to_string());
-    let mut earliest = at.max(state.rest_until);
+    let mut earliest = at.max(state.rest(at));
     if slots == 0 || funds == 0 { earliest = earliest.max(local(tomorrow, Time::MIN, zone)?); }
     if state.events.iter().any(|e| e.kind == "ask") { return Some(earliest); }
     let brief_date = if !state.can_brief(&day.to_string()) { tomorrow } else { day };
     let brief = local(brief_date, time(&settings.brief_at), zone)?;
+    let between = if state.last_run <= at { state.last_run.saturating_add(BETWEEN) } else { at };
     let change = state.events.iter().filter(|e| !matches!(e.kind.as_str(), "brief" | "ask"))
-        .map(|e| e.at.saturating_add(COLLECT).max(state.last_run.saturating_add(BETWEEN))).min();
+        .map(|e| e.at.saturating_add(COLLECT).max(between)).min();
     let next = brief.min(change.unwrap_or(u64::MAX)).max(earliest);
     leave_quiet(settings, next, zone)
 }

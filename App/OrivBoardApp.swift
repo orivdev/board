@@ -89,7 +89,7 @@ struct BoardCommands: Commands {
 
     var body: some Commands {
         CommandGroup(after: .sidebar) {
-            ForEach(Array(Spot.main(hasChief: model.board.chief != nil).enumerated()), id: \.element) { index, item in
+            ForEach(Array(Spot.commands(hasChief: model.board.chief != nil).enumerated()), id: \.element) { index, item in
                 Button(item.title) { place = item }.keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
             }
             Divider()

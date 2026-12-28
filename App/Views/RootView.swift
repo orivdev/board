@@ -9,6 +9,10 @@ enum Spot: Hashable {
     static func main(hasChief: Bool) -> [Spot] {
         [.today] + (hasChief ? [.chief] : []) + [.tasks, .chat, .projects, .library, .machines]
     }
+
+    static func commands(hasChief: Bool) -> [Spot] {
+        main(hasChief: false) + (hasChief ? [.chief] : [])
+    }
     #else
     /// A phone has room for five tabs. The library opens from Projects, where it's used.
     static let main: [Spot] = [.today, .tasks, .chat, .projects, .machines]

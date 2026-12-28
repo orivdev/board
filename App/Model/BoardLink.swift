@@ -5,14 +5,17 @@ struct BoardError: LocalizedError, Sendable {
     var text: String
     var unpaired = false
     var status: Int?
+    var outcome: ChiefOutcome?
     var errorDescription: String? { text }
     var refused: Bool { status.map { (400..<500).contains($0) && ![408, 425, 429].contains($0) } ?? false }
     static let unclearStatus = 504
+    static let updateChief = "Update the Board to use this"
+    static let chiefOff = "Switch on the Chief first"
     static let changed = "This changed. Read it again."
 
-    static func fromRelay(status: Int, body: Data) -> Self {
+    static func fromRelay(status: Int, body: Data, outcome: String? = nil) -> Self {
         Self(text: String(data: body, encoding: .utf8) ?? "The Board had a problem",
-             unpaired: status == 401, status: status)
+             unpaired: status == 401, status: status, outcome: outcome.flatMap(ChiefOutcome.init(rawValue:)))
     }
 }
 
@@ -24,6 +27,11 @@ protocol BoardLink: Sendable {
 enum ChiefKeyRoute {
     static let path = "/v1/chief/key"
     static let relayHeader = "X-Oriv-Relay"
+
+    static func takeInput(_ input: inout String, removing: Bool) -> String? {
+        defer { input = "" }
+        return removing ? nil : input
+    }
 
     static func matches(_ path: String) -> Bool {
         URLComponents(string: path)?.path == Self.path
@@ -72,11 +80,11 @@ struct DirectLink: BoardLink {
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
-            if ChiefKeyRoute.matches(path) {
-                throw BoardError(text: "The Board refused the Claude key change", unpaired: status == 401, status: status)
-            }
-            let said = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
-            throw BoardError(text: said ?? "The Board had a problem (\(status))", unpaired: status == 401, status: status)
+            let response = try? JSONDecoder().decode([String: String].self, from: data)
+            let text = ChiefKeyRoute.matches(path) ? "The Board did not confirm the Claude key change"
+                : response?["error"] ?? "The Board had a problem (\(status))"
+            throw BoardError(text: text, unpaired: status == 401, status: status,
+                             outcome: response?["outcome"].flatMap(ChiefOutcome.init(rawValue:)))
         }
         return data
     }

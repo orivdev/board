@@ -103,7 +103,8 @@ fn handle(hub: &Arc<Hub>, mut request: Request) {
     let mut body = Vec::new();
     let too_large = request.as_reader().take(LARGEST + 1).read_to_end(&mut body).is_err() || body.len() as u64 > LARGEST;
     let method = request.method().clone();
-    let (status, reply) = if from_page {
+    let chief_write = method != Method::Get && path.starts_with("/v1/chief/");
+    let (status, mut reply) = if from_page {
         (403, json!({ "error": "Not from a web page" }))
     } else if too_large {
         (413, json!({ "error": "Too large" }))
@@ -116,11 +117,14 @@ fn handle(hub: &Arc<Hub>, mut request: Request) {
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(hub, &method, path, query, body))) {
             Ok(Some(Ok(value))) => (200, value),
+            Ok(Some(Err(error))) if chief_write && error == crate::chief::UNCERTAIN_WRITE =>
+                (503, json!({ "error": error, "outcome": "unclear" })),
             Ok(Some(Err(error))) => (400, json!({ "error": error })),
             Ok(None) => (404, json!({ "error": "Not found" })),
             Err(_) => (500, json!({ "error": "Something went wrong" })),
         }
     };
+    if chief_write && (400..500).contains(&status) { reply["outcome"] = json!("refused"); }
     let kind = Header::from_bytes("Content-Type", "application/json").expect("a valid header");
     let _ = request.respond(Response::from_string(reply.to_string()).with_status_code(status).with_header(kind));
 }
@@ -152,7 +156,7 @@ fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) 
         value.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
     }
     if path.starts_with("/v1/chief/") {
-        return crate::chief::actions::route(hub, method, path, &get("scope"), if body.is_null() { json!({ "request": get("request") }) } else { body });
+        return crate::chief::actions::route(hub, method, path, &get("scope"), get("offset").parse().unwrap_or_default(), if body.is_null() { json!({ "request": get("request") }) } else { body });
     }
     let done = |result: Result<(), String>| result.map(|()| json!({ "ok": true }));
     Some(match (method, path) {

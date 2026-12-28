@@ -61,7 +61,7 @@ struct ChiefSettingsView: View {
                 }.disabled(!loaded || sending)
                 #if os(macOS)
                 Section("Learning") {
-                    NavigationLink("Learn from history") { ChiefHistoryView() }
+                    NavigationLink("Learn from history") { ChiefHistoryView() }.disabled(!chief.on)
                     if let learning = chief.learning { ChiefLearningStatus(learning: learning) }
                 }
                 ChiefKeySettings(chief: chief)
@@ -198,9 +198,9 @@ struct ChiefKeySettings: View {
                 }.onDisappear { key = "" }
                 ChiefButtons {
                     Button("Save key") {
-                        change(key)
+                        change(removing: false)
                     }.disabled(waiting || key.isEmpty)
-                    if chief.whoPays == "key" { Button("Remove key", role: .destructive) { change(nil) }.disabled(waiting) }
+                    if chief.whoPays == "key" { Button("Remove key", role: .destructive) { change(removing: true) }.disabled(waiting) }
                 }
                 if !changed.isEmpty { Text(changed).font(.subheadline).foregroundStyle(Look.ok) }
             } else {
@@ -211,14 +211,14 @@ struct ChiefKeySettings: View {
         }
     }
 
-    private func change(_ value: String?) {
+    private func change(removing: Bool) {
+        let value = ChiefKeyRoute.takeInput(&key, removing: removing)
         waiting = true
         changed = ""
         Task {
             defer { waiting = false }
             do {
                 try await model.changeClaudeKey(value)
-                if value == key { key = "" }
                 changed = value == nil ? "Key removed." : "Key saved."
             } catch {
                 model.notice = error.localizedDescription
@@ -237,7 +237,7 @@ struct ChiefLearningStatus: View {
             case "running": Text("Reviewing history")
             case "done": Text("History review complete")
             case "limited": Text("History budget reached")
-            case "failed": Text("History review stopped")
+            case "failed", "stopped": Text("History review stopped")
             default: Text("History review")
             }
             if learning.parts > 0 {
@@ -285,7 +285,7 @@ struct ChiefHistoryView: View {
             if let report = model.board.chief?.learning {
                 SectionBox("History review") { ChiefLearningStatus(learning: report).solidCard() }
             }
-            Button(history == nil ? "Scan local history" : "Scan again", action: scan).buttonStyle(.glass).disabled(busy)
+            Button(history == nil ? "Scan local history" : "Scan again", action: scan).buttonStyle(.glass).disabled(busy || !model.chiefEnabled)
             if busy { ProgressView().controlSize(.small).accessibilityLabel("Reading history") }
             if let history {
                 let folders = history.folders.filter { $0.messages > 0 && !$0.id.isEmpty }
@@ -302,7 +302,7 @@ struct ChiefHistoryView: View {
                             LabeledContent("Maximum dollars") {
                                 capField
                             }
-                            Button("Estimate cost", action: price).buttonStyle(.glass).disabled(selected.isEmpty || busy || cap <= 0)
+                            Button("Estimate cost", action: price).buttonStyle(.glass).disabled(selected.isEmpty || busy || !model.chiefEnabled || cap <= 0)
                             if let offer, offer.choice == choice {
                                 let estimate = offer.estimate
                                 VStack(alignment: .leading, spacing: OrivSpacing.small) {
@@ -313,7 +313,7 @@ struct ChiefHistoryView: View {
                                         problem = nil
                                         confirmedOffer = offer
                                     }.mainButton()
-                                        .disabled(busy || estimate.messages == 0 || estimate.estimateId.isEmpty ||
+                                        .disabled(busy || !model.chiefEnabled || estimate.messages == 0 || estimate.estimateId.isEmpty ||
                                                   ["queued", "running"].contains(model.board.chief?.learning?.status ?? ""))
                                 }
                             }
@@ -341,7 +341,7 @@ struct ChiefHistoryView: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { confirmedOffer = nil }.disabled(busy) }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Start learning") { start(reviewed) }.disabled(busy)
+                        Button("Start learning") { start(reviewed) }.disabled(busy || !model.chiefEnabled)
                     }
                 }
             }.frame(minWidth: 520, minHeight: 300)
@@ -362,7 +362,7 @@ struct ChiefHistoryView: View {
     private var editableCap: some View {
         TextField("Maximum dollars", value: $cap, format: .number)
             .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
-            .frame(maxWidth: 120).disabled(busy).onChange(of: cap) { _, _ in offer = nil }
+            .frame(maxWidth: 120).disabled(busy || !model.chiefEnabled).onChange(of: cap) { _, _ in offer = nil }
     }
 
     private func folderRow(_ folder: ChiefHistory.Folder) -> some View {
@@ -377,7 +377,7 @@ struct ChiefHistoryView: View {
                 Text("\(folder.provider) · \(folder.messages) messages · \(folder.first) to \(folder.last)")
                     .font(.subheadline).foregroundStyle(Look.ink2)
             }
-        }.toggleStyle(.checkbox).disabled(busy).accessibilityLabel("Choose \(folder.name) from \(folder.provider)")
+        }.toggleStyle(.checkbox).disabled(busy || !model.chiefEnabled).accessibilityLabel("Choose \(folder.name) from \(folder.provider)")
     }
 
     private func scan() {
@@ -407,7 +407,7 @@ struct ChiefHistoryView: View {
     }
 
     private func work(_ operation: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
+        guard !busy, model.chiefEnabled else { return }
         busy = true
         problem = nil
         Task {

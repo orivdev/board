@@ -66,9 +66,25 @@ private actor ChiefFixtureLink: BoardLink {
         requests.append(try JSONDecoder().decode([String: String].self, from: body ?? Data()))
         let status = responses.isEmpty ? 200 : responses.removeFirst()
         if status != 200 {
-            throw BoardError(text: status == 409 ? BoardError.changed : "Unclear", status: status)
+            throw BoardError(text: status == 409 ? BoardError.changed : "Unclear", status: status,
+                             outcome: status == 409 ? .refused : nil)
         }
-        return Data(#"{"ok":true}"#.utf8)
+        return Data(#"{"ok":true,"outcome":"done"}"#.utf8)
+    }
+}
+
+private actor ChiefPendingLink: BoardLink {
+    private(set) var pages: [String] = []
+
+    func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if path == "/v1/snapshot" {
+            return Data(#"{"version":1,"at":1,"projects":[],"chief":{"on":true,"revisionProtocol":1,"omittedCount":2}}"#.utf8)
+        }
+        pages.append(path)
+        if path.hasSuffix("offset=0") {
+            return Data(#"{"suggestions":[{"id":"waiting","revision":"first"}],"notesToCheck":[],"nextOffset":1}"#.utf8)
+        }
+        return Data(#"{"suggestions":[],"notesToCheck":[{"id":"note","revision":"second"}],"nextOffset":null}"#.utf8)
     }
 }
 
@@ -85,21 +101,23 @@ extension ChiefTests {
     @Test func retriesReuseTheRequestIdAfterRestartAndRefreshOnceAfterSuccess() async throws {
         let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage) }
-        let link = ChiefFixtureLink([504, 200, 200])
+        let link = ChiefFixtureLink([400, 504, 200, 200])
         let beforeRestart = BoardModel(testLink: link, address: "fixture", storage: storage)
         await #expect(throws: BoardError.self) { try await beforeRestart.askChief("What moved?") }
         let stored = try String(contentsOf: storage.appending(path: "chief-requests.json"), encoding: .utf8)
         #expect(!stored.contains("What moved?"))
         #expect(await link.snapshots == 0)
         let reopened = BoardModel(testLink: link, address: "fixture", storage: storage)
+        await #expect(throws: BoardError.self) { try await reopened.askChief("What moved?") }
         try await reopened.askChief("What moved?")
         #expect(await link.snapshots == 1)
         try await reopened.askChief("What moved?")
         #expect(await link.snapshots == 2)
         let ids = await link.requests.compactMap { $0["request"] }
-        #expect(ids.count == 3)
+        #expect(ids.count == 4)
         #expect(ids[0] == ids[1])
-        #expect(ids[1] != ids[2])
+        #expect(ids[1] == ids[2])
+        #expect(ids[2] != ids[3])
     }
 
     @Test func keepAllSendsOnlyTheShownRevisionsAndRefreshesOnceOnAStaleNote() async throws {
@@ -111,6 +129,55 @@ extension ChiefTests {
         await #expect(throws: BoardError.self) { try await model.keepChiefNotes(notes) }
         #expect(await link.snapshots == 1)
         #expect(await link.requests.compactMap { $0["revision"] } == ["shown-a", "shown-b"])
+    }
+
+    @Test func existingShortcutsKeepTheirNumbersAndChiefGetsSeven() {
+        #expect(Spot.commands(hasChief: false) == [.today, .tasks, .chat, .projects, .library, .machines])
+        #expect(Spot.commands(hasChief: true) == [.today, .tasks, .chat, .projects, .library, .machines, .chief])
+        #expect(Spot.main(hasChief: true).prefix(2) == [.today, .chief])
+    }
+
+    @Test func explicitRefusalReleasesTheIdAndOlderBoardsAskForAnUpdate() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let link = ChiefFixtureLink([409, 200])
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let note = try JSONDecoder().decode(ChiefNote.self, from: Data(#"{"id":"n"}"#.utf8))
+        do {
+            try await model.reviewChiefNote(.note("keep", shown: note))
+            Issue.record("a missing revision was accepted")
+        } catch let error as BoardError {
+            #expect(error.text == BoardError.updateChief)
+        }
+        #expect(await link.requests.isEmpty)
+        await #expect(throws: BoardError.self) { try await model.askChief("What moved?") }
+        try await model.askChief("What moved?")
+        let ids = await link.requests.compactMap { $0["request"] }
+        #expect(ids.count == 2)
+        #expect(ids[0] != ids[1])
+    }
+
+    @Test func theKeyDraftClearsBeforeSendingOrRemoving() {
+        var field = "example-key-input"
+        let sending = ChiefKeyRoute.takeInput(&field, removing: false)
+        #expect(sending == "example-key-input")
+        #expect(field.isEmpty)
+        field = "another-example"
+        #expect(ChiefKeyRoute.takeInput(&field, removing: true) == nil)
+        #expect(field.isEmpty)
+    }
+
+    @Test func loadMoreReadsEveryPendingPageWithTheDisplayedRevisions() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let link = ChiefPendingLink()
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        await model.refresh()
+        #expect(model.board.chief?.omittedCount == 2)
+        try await model.loadChiefPending()
+        #expect(model.chiefPending?.suggestions.map(\.revision) == ["first"])
+        #expect(model.chiefPending?.notesToCheck.map(\.revision) == ["second"])
+        #expect(await link.pages == ["/v1/chief/pending?offset=0", "/v1/chief/pending?offset=1"])
     }
 
     @Test func learningOfferBindsTheFoldersAndCapShownForConfirmation() throws {

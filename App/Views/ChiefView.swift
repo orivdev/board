@@ -35,6 +35,7 @@ struct ChiefView: View {
     @Environment(BoardModel.self) private var model
     @State private var changing = false
     @State private var lastDecision = ""
+    @State private var loadingPending = false
 
     var body: some View {
         if let chief = model.board.chief {
@@ -44,10 +45,10 @@ struct ChiefView: View {
                     off(chief)
                 } else {
                     brief(chief)
-                    suggestions(chief)
-                    notes(chief.notesToCheck)
-                    if chief.omittedCount > 0 {
-                        Text("\(chief.omittedCount) older items are hidden.").font(.subheadline).foregroundStyle(Look.ink3)
+                    suggestions(model.chiefPending?.suggestions ?? chief.suggestions)
+                    notes(model.chiefPending?.notesToCheck ?? chief.notesToCheck)
+                    if chief.omittedCount > 0 && model.chiefPending == nil {
+                        Button("\(chief.omittedCount) more", action: loadPending).buttonStyle(.glass).disabled(loadingPending)
                     }
                     ChiefAskView(answers: chief.recentAsks)
                     SectionBox("What it knows") {
@@ -65,7 +66,7 @@ struct ChiefView: View {
                 }
             }
             .navigationTitle("Chief of staff").toolbarTitleDisplayModeInline()
-            .refreshable { await model.refresh() }
+            .refreshable { await model.refreshChief() }
         }
     }
 
@@ -141,8 +142,16 @@ struct ChiefView: View {
         }
     }
 
-    private func suggestions(_ chief: ChiefSnapshot) -> some View {
-        let visible = chief.suggestions.filter { ["waiting", "mayHaveBeenSent", "mayHaveBeenAdded"].contains($0.status) }
+    private func loadPending() {
+        loadingPending = true
+        Task {
+            defer { loadingPending = false }
+            _ = await model.attempt(refreshAfter: false) { try await model.loadChiefPending() }
+        }
+    }
+
+    private func suggestions(_ suggestions: [ChiefSuggestion]) -> some View {
+        let visible = suggestions.filter { ["waiting", "mayHaveBeenSent", "mayHaveBeenAdded"].contains($0.status) }
         return SectionBox("Suggestions") {
             if !lastDecision.isEmpty {
                 Text(lastDecision).font(.subheadline).foregroundStyle(Look.ok)
@@ -278,7 +287,7 @@ struct ChiefSuggestionRow: View {
                         editor = Editor(shown: suggestion, declining: false)
                     }.accessibilityLabel("Edit \(suggestion.title)")
                     Button("Decline") { draft = ""; editor = Editor(shown: suggestion, declining: true) }.accessibilityLabel("Decline \(suggestion.title)")
-                }.disabled(sending)
+                }.disabled(sending || !model.chiefEnabled)
             }
         }
         .sheet(item: $editor) { item in
@@ -286,7 +295,7 @@ struct ChiefSuggestionRow: View {
                 title: item.declining ? "Decline suggestion" : "Edit suggestion",
                 field: item.declining ? "Reason (optional)" : item.shown.message ? "Message" : "Task title",
                 action: item.declining ? "Decline" : item.shown.message ? "Send" : "Add task",
-                text: $draft, optional: item.declining, busy: sending, problem: status
+                text: $draft, optional: item.declining, busy: sending || !model.chiefEnabled, problem: status
             ) {
                 if item.declining { decide("decline", shown: item.shown, reason: draft) }
                 else { decide("approve", shown: item.shown, text: draft) }
@@ -295,7 +304,7 @@ struct ChiefSuggestionRow: View {
     }
 
     private func decide(_ action: String, shown: ChiefSuggestion, text: String? = nil, reason: String? = nil) {
-        guard !sending else { return }
+        guard !sending, model.chiefEnabled else { return }
         sending = true
         status = ""
         Task {
@@ -368,7 +377,7 @@ struct ChiefAskView: View {
             Panel {
                 VStack(alignment: .leading, spacing: OrivSpacing.small) {
                     field
-                    Button("Ask now", action: ask).buttonStyle(.glass).disabled(sending)
+                    Button("Ask now", action: ask).buttonStyle(.glass).disabled(sending || !model.chiefEnabled)
                     if queued { Text("Question queued.").font(.subheadline).foregroundStyle(Look.ink3) }
                 }
                 ForEach(Array(answers.prefix(10).enumerated()), id: \.offset) { _, answer in
@@ -401,7 +410,7 @@ struct ChiefAskView: View {
     }
 
     private func ask() {
-        guard !sending else { return }
+        guard !sending, model.chiefEnabled else { return }
         let submitted = question
         sending = true
         Task {

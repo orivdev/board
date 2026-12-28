@@ -21,6 +21,17 @@ struct BoardFields {
     func get<T: Decodable>(_ name: String, _ fallback: T) -> T { optional(name) ?? fallback }
 }
 
+enum ChiefOutcome: String, Decodable, Sendable {
+    case refused, done, unclear
+    var terminal: Bool { self == .refused || self == .done }
+}
+
+struct ChiefPending: Decodable, Sendable {
+    var suggestions: [ChiefSuggestion]
+    var notesToCheck: [ChiefNote]
+    var nextOffset: Int?
+}
+
 struct ChiefSnapshot: Decodable, Sendable {
     var on: Bool
     var state: String
@@ -41,6 +52,7 @@ struct ChiefSnapshot: Decodable, Sendable {
     var recentAsks: [ChiefAnswer]
     var learning: ChiefLearning?
     var omittedCount: Int
+    var revisionProtocol: Int
 
     var waiting: Int { suggestions.count { $0.status == "waiting" } + notesToCheck.count }
     var payer: String { whoPays == "key" ? "Your Claude API credits" : "Your Claude plan" }
@@ -55,8 +67,8 @@ struct ChiefSnapshot: Decodable, Sendable {
         dollarsThisMonth = f.get("dollarsThisMonth", 0); runsThisMonth = f.optional("runsThisMonth")
         whoPays = f.get("whoPays", "plan"); lastProblem = f.get("lastProblem", "")
         nextWake = f.optional("nextWake"); nextBrief = f.optional("nextBrief")
-        let last: ChiefAnswer? = f.optional("lastAsk")
-        recentAsks = f.get("recentAsks", last.map { [$0] } ?? [])
+        recentAsks = f.get("recentAsks", [])
+        revisionProtocol = f.get("revisionProtocol", 0)
         learning = f.optional("learning"); omittedCount = f.get("omittedCount", 0)
     }
 }
@@ -235,11 +247,13 @@ struct ChiefEstimate: Decodable, Sendable {
     var parts: Int
     var estimateDollars: Double
     var capDollars: Double
+    var outcome: ChiefOutcome?
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)
         estimateId = f.get("estimateId", ""); messages = f.get("messages", 0); parts = f.get("parts", 0)
         estimateDollars = f.get("estimateDollars", 0); capDollars = f.get("capDollars", 0)
+        outcome = f.optional("outcome")
     }
 }
 
@@ -263,10 +277,11 @@ struct ChiefReply: Decodable, Sendable {
     var reason: String
     var unresolved: Bool { status.hasPrefix("mayHave") }
     var known: Bool { !unresolved && (ok != nil || ["approved", "declined", "waiting"].contains(status)) }
+    var outcome: ChiefOutcome?
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)
-        ok = f.optional("ok")
+        ok = f.optional("ok"); outcome = f.optional("outcome")
         status = f.get("status", "")
         reason = f.get("reason", f.get("problem", ""))
     }

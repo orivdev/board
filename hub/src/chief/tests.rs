@@ -392,3 +392,162 @@ fn snapshot_is_cached_capped_and_limited_to_waiting_or_uncertain_suggestions() {
     assert_eq!(view["suggestions"][0]["revision"].as_str().unwrap().len(), 24);
     assert!(!view["suggestions"].as_array().unwrap().iter().any(|s| s["status"] == "approved"));
 }
+
+#[test]
+fn future_charges_count_against_today_without_a_future_date_lockout() {
+    let home = Temp::new();
+    let chief = home.chief(settings());
+    let future = at("2036-02-16T10:00:00Z[UTC]");
+    let today = at("2026-02-16T10:00:00Z[UTC]");
+    let run = chief.begin(&future, "check", "", u64::MAX, |_| Ok(())).unwrap();
+    chief.finish(&run, Some(0.01), Some("An old failure"), &future, |_| {}).unwrap();
+    chief.change(|s| { s.prune(millis(&future) + 31 * DAY); Ok(()) }).unwrap();
+    assert_eq!(chief.view_at(&today).unwrap()["runsToday"], 1);
+    let next = chief.begin(&today, "ask", "", u64::MAX, |_| Ok(())).unwrap();
+    chief.finish(&next, Some(0.02), None, &today, |_| {}).unwrap();
+    assert_eq!(chief.view_at(&today).unwrap()["dollarsToday"], 0.03);
+    assert!(chief.begin(&today, "ask", "", u64::MAX, |_| Ok(())).is_err());
+    let tomorrow = at("2026-02-17T10:00:00Z[UTC]");
+    assert_eq!(chief.view_at(&tomorrow).unwrap()["runsToday"], 1);
+    assert!(chief.begin(&tomorrow, "ask", "", u64::MAX, |_| Ok(())).is_ok());
+}
+
+#[test]
+fn old_questions_with_credentials_are_closed_without_a_charge_or_an_echo() {
+    let home = Temp::new();
+    let chief = home.chief(settings());
+    let now = at("2026-02-16T10:00:00Z[UTC]");
+    for (i, raw) in ["Use this PIN 1234", "Please check the preview. My OTP is: 45678"].into_iter().enumerate() {
+        let fixture = json!({"events":[{"key":format!("ask:{i}"),"project":"","at":millis(&now),"text":raw,"kind":"ask"}]});
+        store::save_in(home.path(), STATE, &fixture).unwrap();
+        chief.wake(&picture(), &|| now.clone(), false, &|_, _| panic!("used an unsafe question")).unwrap();
+        let state = chief.state().unwrap();
+        assert!(state.events.is_empty());
+        assert!(state.runs.is_empty());
+        assert!(state.recent_asks.is_empty());
+        assert!(!chief.view().to_string().contains(raw));
+    }
+}
+
+#[test]
+fn snapshot_reserves_space_for_suggestions_and_pending_pages_recover_omissions() {
+    let home = Temp::new();
+    let chief = home.chief(Settings {
+        on: true,
+        sites: (0..20).map(|i| Site { project: "example/catalog".into(), url: format!("https://example.org/{i}"), about: "A useful example. ".repeat(100) }).collect(),
+        ..settings()
+    });
+    chief.change(|s| {
+        let evidence = (0..8).map(|i| json!({"id":format!("m{i}"),"text":"e".repeat(160)})).collect::<Vec<_>>();
+        let point = json!({"text":"f".repeat(450),"sources":["m1"],"evidence":evidence});
+        s.recent_asks.push(json!({"at":1,"question":"q".repeat(1500),"points":vec![point.clone();6],"headline":point}));
+        s.brief = Some(serde_json::from_value(json!({"at":1,"headline":point,"needs":vec![point.clone();5],"moved":vec![point.clone();5],"risk":point,"suggestions":[]})).unwrap());
+        for i in 0..100 {
+            s.suggestions.push(serde_json::from_value(json!({"id":format!("s{i}"),"createdAt":i,"title":"Read report","text":"x".repeat(1800),
+                "kind":"message","project":"example/catalog","session":{"environment":"machine","thread":"session"},"reason":"Check","decidedAt":0,
+                "decisionReason":"","status":"waiting","evidence":evidence})).unwrap());
+        }
+        s.notes.push(serde_json::from_value(json!({"id":"tail","scope":"you","kind":"fact","text":"Neutral fixture entry","from":"fixture"})).unwrap());
+        Ok(())
+    }).unwrap();
+    let view = chief.view();
+    assert!(view.to_string().len() <= SNAPSHOT_BYTES);
+    assert_eq!(view["suggestions"][0]["id"], "s99");
+    assert!(view.get("lastAsk").is_none());
+    assert!(view["omittedCount"].as_u64().unwrap() > 0);
+    assert_eq!(view["sites"].as_array().unwrap().len(), 0);
+    let mut ids = BTreeSet::new();
+    let mut offset = 0;
+    loop {
+        let page = chief.pending(offset).unwrap();
+        assert!(page.to_string().len() <= SNAPSHOT_BYTES);
+        for key in ["suggestions", "notesToCheck"] {
+            for item in page[key].as_array().unwrap() { assert!(ids.insert(item["id"].as_str().unwrap().to_owned())); }
+        }
+        let Some(next) = page["nextOffset"].as_u64() else { break };
+        assert!(next as usize > offset);
+        offset = next as usize;
+    }
+    assert_eq!(ids.len(), 101);
+    assert!(ids.contains("tail"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_detects_replacement_with_the_same_size_and_timestamp() {
+    let home = Temp::new();
+    let chief = home.chief(settings());
+    let mut state = State { last_problem: "first".into(), ..Default::default() };
+    store::save_in(home.path(), STATE, &state).unwrap();
+    assert_eq!(chief.view()["lastProblem"], "first");
+    let path = home.path().join(STATE);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    state.last_problem = "other".into();
+    store::save_in(home.path(), STATE, &state).unwrap();
+    fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    assert_eq!(chief.view()["lastProblem"], "other");
+}
+
+#[test]
+fn adding_a_site_after_a_private_failure_cannot_cause_a_third_run() {
+    let home = Temp::new();
+    let config = Settings { daily_runs: 8, daily_dollars: 3.0, ..settings() };
+    let chief = home.chief(config.clone());
+    let pic = picture();
+    let first = at("2026-02-16T15:11:00Z[UTC]");
+    let later = at("2026-02-16T15:45:00Z[UTC]");
+    chief.change(|s| {
+        s.brief_days.insert(first.date().to_string());
+        s.event("think:2026-02-16:15:00".into(), millis(&first) - 11 * MINUTE, "think", "", "Scheduled review is due");
+        Ok(())
+    }).unwrap();
+    let fail = |_: &Path, call: agents::ChiefCall<'_>| {
+        assert!(matches!(call.tools, agents::Tools::None));
+        agents::ChiefReply { cost: Some(0.01), output: Err("Failed".into()) }
+    };
+    chief.wake(&pic, &|| first.clone(), false, &fail).unwrap_err();
+    let chief = home.chief(Settings { sites: vec![Site { project: "example/catalog".into(), url: "https://example.org".into(), about: "Example".into() }], ..config });
+    chief.wake(&pic, &|| later.clone(), false, &fail).unwrap_err();
+    let state = chief.state().unwrap();
+    assert_eq!(state.runs.len(), 2);
+    assert!(state.events.is_empty());
+    assert!(state.last_problem.contains("two attempts"));
+}
+
+#[test]
+fn archive_ceilings_drop_oldest_records() {
+    let mut state = State::default();
+    for i in 0..100_002 {
+        let key = format!("{i:06}");
+        state.retired_receipts.insert(key.clone());
+        state.retired_at.insert(key, i);
+    }
+    state.removed_notes.insert("you".into(), (0..1_002).map(|i| format!("note {i}")).collect());
+    for i in 0..2_002 {
+        let id = format!("lesson-{i}");
+        state.lesson_at.insert(id.clone(), i);
+        state.lesson_evidence.insert(id, vec!["evidence".into()]);
+    }
+    state.tidy();
+    assert_eq!(state.retired_receipts.len(), 100_000);
+    assert!(!state.retired_receipts.contains("000001"));
+    assert_eq!(state.removed_notes["you"][0], "note 2");
+    assert_eq!(state.lesson_evidence.len(), 2_000);
+    assert!(!state.lesson_evidence.contains_key("lesson-1"));
+}
+
+#[test]
+fn the_reservation_itself_rejects_a_third_event_attempt() {
+    let home = Temp::new();
+    let chief = home.chief(settings());
+    let now = at("2026-02-16T10:00:00Z[UTC]");
+    chief.change(|s| {
+        s.event("event".into(), millis(&now), "think", "", "Scheduled review is due");
+        s.events[0].attempts = 2;
+        Ok(())
+    }).unwrap();
+    let keys = BTreeSet::from(["event".to_owned()]);
+    assert!(chief.begin(&now, "web", "", u64::MAX, |s| s.claim_events(&keys)).is_err());
+    assert!(chief.begin(&now, "think", "", u64::MAX, |s| s.claim_events(&keys)).is_err());
+    assert!(chief.state().unwrap().runs.is_empty());
+}

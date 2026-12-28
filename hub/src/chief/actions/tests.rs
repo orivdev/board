@@ -18,7 +18,7 @@ fn stage(chief: &Chief, id: &str, kind: &str) -> String {
 #[test]
 fn double_taps_send_only_once_and_preserve_the_edited_text_exactly() {
     let dir = Temp::new();
-    let chief = dir.chief(Settings::default());
+    let chief = dir.chief(Settings { on: true, ..Default::default() });
     let revision = stage(&chief, "message", "message");
     let pic = picture();
     let date = at("2026-02-16T09:00:00Z[UTC]");
@@ -55,7 +55,7 @@ fn double_taps_send_only_once_and_preserve_the_edited_text_exactly() {
 #[test]
 fn lost_send_reply_can_never_retry_even_with_a_fresh_request_id() {
     let dir = Temp::new();
-    let chief = dir.chief(Settings::default());
+    let chief = dir.chief(Settings { on: true, ..Default::default() });
     let revision = stage(&chief, "message", "message");
     let pic = picture();
     let now = at("2026-02-16T09:00:00Z[UTC]");
@@ -71,7 +71,7 @@ fn lost_send_reply_can_never_retry_even_with_a_fresh_request_id() {
 #[test]
 fn approvals_recheck_session_and_only_notes_kept_by_the_owner_enter_the_brain() {
     let dir = Temp::new();
-    let chief = dir.chief(Settings::default());
+    let chief = dir.chief(Settings { on: true, ..Default::default() });
     let revision = stage(&chief, "message", "message");
     let mut pic = picture();
     pic.projects[0].sessions.clear();
@@ -101,7 +101,7 @@ fn approvals_recheck_session_and_only_notes_kept_by_the_owner_enter_the_brain() 
 #[test]
 fn different_request_ids_cannot_repeat_a_decided_idea() {
     let dir = Temp::new();
-    let chief = dir.chief(Settings::default());
+    let chief = dir.chief(Settings { on: true, ..Default::default() });
     let revision = stage(&chief, "idea", "idea");
     let pic = picture();
     let date = at("2026-02-16T09:00:00Z[UTC]");
@@ -117,7 +117,7 @@ fn different_request_ids_cannot_repeat_a_decided_idea() {
 #[test]
 fn a_certain_send_failure_leaves_the_suggestion_waiting_for_a_fresh_approval() {
     let dir = Temp::new();
-    let chief = dir.chief(Settings::default());
+    let chief = dir.chief(Settings { on: true, ..Default::default() });
     let revision = stage(&chief, "message", "message");
     let now = at("2026-02-16T09:00:00Z[UTC]");
     let mut action = Action { request: "first".into(), id: "message".into(), action: "approve".into(), revision, ..Default::default() };
@@ -132,7 +132,7 @@ fn a_certain_send_failure_leaves_the_suggestion_waiting_for_a_fresh_approval() {
 #[test]
 fn a_changed_suggestion_cannot_be_sent_or_declined_using_the_old_revision() {
     let dir = Temp::new();
-    let chief = dir.chief(Settings::default());
+    let chief = dir.chief(Settings { on: true, ..Default::default() });
     let revision = stage(&chief, "message", "message");
     let pic = picture();
     let now = at("2026-02-16T09:00:00Z[UTC]");
@@ -183,4 +183,73 @@ fn the_switch_removes_the_picture_and_off_observation_does_not_write() {
     assert_eq!(std::fs::read(ledger_file).unwrap(), before);
     let now = at("2026-02-16T10:00:00Z[UTC]");
     assert_eq!(chief.wake(&pic, &|| now.clone(), true, &|_, _| panic!("ran while off")).unwrap_err(), "Switch on the Chief first");
+}
+
+#[test]
+fn disabled_actions_refuse_before_touching_state_or_sending() {
+    let home = Temp::new();
+    let chief = home.chief(Settings { on: true, ..Default::default() });
+    let pic = picture();
+    let revision = stage(&chief, "message", "message");
+    chief.settings_action("off", &json!({"on":false}), &pic).unwrap();
+    let path = home.path().join(super::super::STATE);
+    let before = std::fs::read(&path).unwrap();
+    let now = Zoned::now();
+    let action = Action { request: "blocked".into(), id: "message".into(), revision, action: "approve".into(), ..Default::default() };
+    assert_eq!(chief.decide(&action, &pic, &now, |_, _, _| panic!("send while off"), |_, _, _| panic!("add while off")).unwrap_err(), super::super::OFF);
+    assert_eq!(chief.ask(&action, &now).unwrap_err(), super::super::OFF);
+    assert_eq!(chief.review_note(&action, &pic).unwrap_err(), super::super::OFF);
+    assert_eq!(chief.edit_brain(&action, &pic).unwrap_err(), super::super::OFF);
+    assert_eq!(chief.queue_learning(Action::default()).unwrap_err(), super::super::OFF);
+    assert_eq!(chief.estimate_learning(Action::default()).unwrap_err(), super::super::OFF);
+    assert_eq!(before, std::fs::read(path).unwrap());
+    assert!(chief.brain_list("you", &pic).is_ok());
+}
+
+#[test]
+fn switch_off_survives_picture_removal_failure_and_cleanup_retries() {
+    let home = Temp::new();
+    let chief = home.chief(Settings { on: true, ..Default::default() });
+    let pic = picture();
+    let path = home.path().join(super::super::PICTURE);
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(chief.settings_action("off", &json!({"on":false}), &pic).unwrap()["ok"], true);
+    assert!(!chief.is_on());
+    assert!(chief.remove_picture_if_off().is_err());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, b"old picture").unwrap();
+    chief.remove_picture_if_off().unwrap();
+    assert!(!path.exists());
+    assert_eq!(chief.settings_action("off", &json!({"on":false}), &pic).unwrap()["ok"], true);
+}
+
+#[test]
+fn settings_refuse_invalid_requests_and_reconcile_an_unclear_receipt_without_reapplying_it() {
+    let home = Temp::new();
+    let chief = home.chief(Settings { on: true, ..Default::default() });
+    let pic = picture();
+    assert!(chief.settings_action("invalid", &json!({"dailyRuns":2000}), &pic).is_err());
+    assert_eq!(chief.settings_action("invalid", &json!({"dailyRuns":4}), &pic).unwrap()["ok"], true);
+    let current = chief.settings().unwrap();
+    chief.change(|s| {
+        Chief::receipt(s, "matching", json!({"status":"mayHaveChanged", "desired":settings_json(current.clone())}));
+        Chief::receipt(s, "different", json!({"status":"mayHaveChanged", "desired":settings_json(Settings { on:false, ..current })}));
+        Ok(())
+    }).unwrap();
+    assert_eq!(chief.settings_action("matching", &json!({"dailyRuns":4}), &pic).unwrap()["ok"], true);
+    assert_eq!(chief.settings_action("different", &json!({"on":false}), &pic).unwrap()["status"], "refused");
+    assert!(chief.is_on());
+}
+
+#[test]
+fn missing_revisions_request_an_update_and_stale_revisions_request_a_reload() {
+    let home = Temp::new();
+    let chief = home.chief(Settings { on: true, ..Default::default() });
+    stage(&chief, "message", "message");
+    let pic = picture();
+    let now = Zoned::now();
+    for (revision, wanted) in [("", super::super::UPDATE_BOARD), ("old", super::super::CHANGED)] {
+        let command = Action { request: "check".into(), id: "message".into(), revision: revision.into(), action: "approve".into(), ..Default::default() };
+        assert_eq!(chief.decide(&command, &pic, &now, |_, _, _| unreachable!(), |_, _, _| unreachable!()).unwrap_err(), wanted);
+    }
 }

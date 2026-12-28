@@ -37,21 +37,29 @@ impl Action {
     }
 }
 
-pub fn route(hub: &Hub, method: &Method, path: &str, scope: &str, body: Value) -> Option<Result<Value, String>> {
+pub fn route(hub: &Hub, method: &Method, path: &str, scope: &str, offset: usize, body: Value) -> Option<Result<Value, String>> {
     let chief = hub.chief();
     let handle = || {
         if method == &Method::Get {
             return match path {
                 "/v1/chief/settings" => chief.settings().map(settings_json),
                 "/v1/chief/brain" => chief.brain_list(scope, &hub.chief_picture()),
-                "/v1/chief/history/scan" => learn::scan(),
+                "/v1/chief/pending" => chief.pending(offset),
+                "/v1/chief/history/scan" => {
+                    chief.require_on()?;
+                    {
+                        let _lock = chief.lock_state()?;
+                        chief.require_on()?;
+                    }
+                    learn::scan()
+                },
                 _ => Err("Unknown Chief request".into()),
             };
         }
         let command: Action = serde_json::from_value(body.clone()).map_err(|_| "The Chief request could not be read")?;
         match (method, path) {
             (Method::Put, "/v1/chief/settings") => chief.settings_action(&command.request, &body, &hub.chief_picture()),
-            (Method::Put | Method::Delete, "/v1/chief/key") => chief.external_checked(&command.request, |_| {
+            (Method::Put | Method::Delete, "/v1/chief/key") => chief.external_checked(&command.request, false, |_| {
                 if method == &Method::Put && !key::valid(command.key.trim()) { return Err("Enter an Anthropic API key".into()); }
                 Ok(())
             }, |_| {
@@ -70,7 +78,20 @@ pub fn route(hub: &Hub, method: &Method, path: &str, scope: &str, body: Value) -
             _ => Err("Unknown Chief request".into()),
         }
     };
-    path.starts_with("/v1/chief/").then(handle)
+    path.starts_with("/v1/chief/").then(|| handle().map(|mut value| {
+        if method != &Method::Get {
+            value["outcome"] = json!(match value["status"].as_str() {
+                Some("refused" | "waiting") => "refused",
+                Some(status) if status.starts_with("mayHave") => "unclear",
+                _ => "done",
+            });
+            if path == "/v1/chief/settings" && let Some(fields) = value.as_object_mut() {
+                fields.remove("desired");
+                fields.remove("enabling");
+            }
+        }
+        value
+    }))
 }
 
 fn settings_json(s: Settings) -> Value {
@@ -96,15 +117,27 @@ fn updated_settings(current: &Settings, body: &Value, picture: &Picture) -> Resu
     Ok(new)
 }
 
+fn settings_transition(state: &mut State, on: bool, enabling: bool) {
+    if enabling {
+        state.enabled_at = 0;
+        state.needs_since.clear();
+        state.stalls.clear();
+        state.machines.clear();
+    }
+    if !on { learn::stop(state, "The Chief was switched off."); }
+}
+
 fn owner_scope(scope: &str, picture: &Picture) -> bool {
     brain::known_scope(scope, picture)
         || scope.strip_prefix("diary/").is_some_and(|date| date.parse::<jiff::civil::Date>().is_ok())
 }
 
 impl Chief {
-    fn external_checked(&self, request: &str, check: impl Fn(&State) -> Result<(), String>,
+    fn external_checked(&self, request: &str, only_on: bool, check: impl Fn(&State) -> Result<(), String>,
         apply: impl FnOnce(&mut State) -> Result<(), String>) -> Result<Value, String> {
+        if only_on { self.require_on()?; }
         let previous = self.change(|state| {
+            if only_on { self.require_on()?; }
             let receipt = Self::repeat(state, request)?;
             if receipt.is_none() {
                 check(state)?;
@@ -113,19 +146,32 @@ impl Chief {
             Ok(receipt)
         })?;
         if let Some(previous) = previous { return Ok(previous); }
+        let mut attempted = false;
         let result = self.change(|state| {
+            if only_on { self.require_on()?; }
             check(state)?;
+            attempted = true;
             apply(state)?;
             Ok(Self::receipt(state, request, json!({ "ok": true })))
         });
         match result {
-            Err(error) if error == super::CHANGED => {
-                self.change(|state| { Self::receipt(state, request, json!({ "ok": false, "status": "refused", "reason": error })); Ok(()) })?;
+            Err(error) if !attempted => {
+                if error != super::OFF {
+                    self.change(|state| {
+                        if only_on { self.require_on()?; }
+                        Self::receipt(state, request, json!({ "ok": false, "status": "refused", "reason": error }));
+                        Ok(())
+                    })?;
+                }
                 Err(error)
             }
             Err(error) => {
                 let unclear = json!({ "ok": false, "status": "mayHaveChanged", "problem": error });
-                let _ = self.change(|state| { Self::receipt(state, request, unclear.clone()); Ok(()) });
+                let _ = self.change(|state| {
+                    if only_on { self.require_on()?; }
+                    Self::receipt(state, request, unclear.clone());
+                    Ok(())
+                });
                 Ok(unclear)
             }
             success => success,
@@ -133,37 +179,64 @@ impl Chief {
     }
 
     fn settings_action(&self, request: &str, body: &Value, picture: &Picture) -> Result<Value, String> {
-        self.external_checked(request, |_| {
-            let current: store::Config = store::read_in(&self.home, "config.json")?;
-            updated_settings(&current.chief, body, picture).map(|_| ())
-        }, |state| {
-            let lock = store::lock_file(&self.home, "config.lock")?;
-            lock.lock().map_err(|_| "Could not lock the Board settings")?;
-            let mut config: store::Config = store::read_in(&self.home, "config.json")?;
-            let new = updated_settings(&config.chief, body, picture)?;
-            if new.on && !config.chief.on {
-                brain::read_role(&self.home)?;
-                state.enabled_at = 0;
-                state.needs_since.clear();
-                state.stalls.clear();
-                state.machines.clear();
-            }
-            if !new.on { self.remove_picture()?; }
-            config.chief = new;
-            store::save_in(&self.home, "config.json", &config)
-        })
+        let delivery = store::lock_file(&self.home, "chief-delivery.lock")?;
+        delivery.lock().map_err(|_| "Could not lock Chief delivery")?;
+        let _state_lock = self.lock_state()?;
+        let lock = store::lock_file(&self.home, "config.lock")?;
+        lock.lock().map_err(|_| "Could not lock the Board settings")?;
+        let mut state = self.state()?;
+        let previous = Self::repeat(&state, request)?;
+        let mut config: store::Config = store::read_in(&self.home, "config.json")?;
+        let stored = settings_json(config.chief.clone());
+        if let Some(previous) = previous {
+            if previous["status"] != "mayHaveChanged" { return Ok(previous); }
+            let matches = if previous["desired"].is_null() {
+                updated_settings(&config.chief, body, picture).is_ok_and(|desired| settings_json(desired) == stored)
+            } else { previous["desired"] == stored };
+            let result = if matches { json!({ "ok": true }) }
+                else { json!({ "ok": false, "status": "refused", "reason": "The stored settings differ. Read them again." }) };
+            if matches { settings_transition(&mut state, config.chief.on, previous["enabling"] == true); }
+            Self::receipt(&mut state, request, result.clone());
+            let _ = self.save_state(&state);
+            if !config.chief.on { let _ = self.remove_picture(); }
+            return Ok(result);
+        }
+        let new = updated_settings(&config.chief, body, picture)?;
+        if new.on && !config.chief.on { brain::read_role(&self.home)?; }
+        let desired = settings_json(new.clone());
+        let enabling = new.on && !config.chief.on;
+        let claim = Self::receipt(&mut state, request, json!({
+            "ok": false, "status": "mayHaveChanged", "desired": desired, "enabling": enabling
+        }));
+        self.save_state(&state).map_err(|_| "The settings were not changed because their request could not be recorded")?;
+
+        config.chief = new;
+        let result = match store::save_in(&self.home, "config.json", &config) {
+            Ok(()) => json!({ "ok": true }),
+            Err(problem) => match store::read_in::<store::Config>(&self.home, "config.json") {
+                Ok(actual) if settings_json(actual.chief.clone()) == desired => json!({ "ok": true }),
+                Ok(_) => json!({ "ok": false, "status": "refused", "reason": problem }),
+                Err(_) => claim,
+            },
+        };
+        if result["ok"] == true {
+            settings_transition(&mut state, config.chief.on, enabling);
+            if !config.chief.on { let _ = self.remove_picture(); }
+        }
+        Self::receipt(&mut state, request, result.clone());
+        let _ = self.save_state(&state);
+        Ok(result)
     }
 
     fn ask(&self, command: &Action, now: &Zoned) -> Result<Value, String> {
-        self.change(|state| {
+        self.action(|state| {
             if let Some(old) = Self::repeat(state, &command.request)? { return Ok(old); }
-            if !self.settings()?.on { return Err("Switch on the Chief before asking".into()); }
             if state.events.iter().filter(|e| e.kind == "ask").count() >= 20 { return Err("The Chief already has questions waiting".into()); }
             let text = command.text.as_deref().unwrap_or(&command.question);
             if !reading::valid_question(text) {
                 return Err("Use one line and keep the question under 1,500 characters".into());
             }
-            if learn::redact_lines(text).trim() == "[redacted]" {
+            if reading::clean_question(text).is_none() {
                 return Err("Remove private credentials from the question".into());
             }
             let id = format!("ask:{}", digest(&[&command.request]));
@@ -175,9 +248,26 @@ impl Chief {
     fn decide(&self, command: &Action, picture: &Picture, now: &Zoned,
               send: impl FnOnce(&ThreadRef, &str, &str) -> Result<(), Delivery>,
               add: impl FnOnce(&str, &str, &str) -> Result<(), Delivery>) -> Result<Value, String> {
+        self.require_on()?;
+        let delivery = store::lock_file(&self.home, "chief-delivery.lock")?;
+        if let Err(error) = delivery.try_lock() {
+            if !matches!(error, std::fs::TryLockError::WouldBlock) { return Err("Could not lock Chief delivery".into()); }
+            {
+                let _lock = self.lock_state()?;
+                self.require_on()?;
+                let state = self.state()?;
+                if let Some(old) = Self::repeat(&state, &command.request)? { return Ok(old); }
+                if let Some(one) = state.suggestions.iter().find(|one| one.id == command.id && one.status.starts_with("mayHave")) {
+                    super::check_revision(&command.revision, &one.revision())?;
+                    return Ok(json!({ "status": one.status }));
+                }
+            }
+            delivery.lock().map_err(|_| "Could not lock Chief delivery")?;
+        }
         let mut approved = None;
-        let previous = self.change(|state| {
+        let previous = self.action(|state| {
             if let Some(old) = Self::repeat(state, &command.request)? { return Ok(old); }
+            if command.revision.is_empty() { return Err(super::UPDATE_BOARD.into()); }
             let s = state.suggestions.iter_mut().find(|s| s.id == command.id).ok_or(super::CHANGED)?;
             super::check_revision(&command.revision, &s.revision())?;
             if s.status != "waiting" {
@@ -188,7 +278,7 @@ impl Chief {
             match command.action.as_str() {
                 "decline" => {
                     s.status = "declined".into();
-                    reading::suppress(&mut state.declined, &s.project, &s.title);
+                    reading::suppress(&mut state.declined, &mut state.declined_at, &s.project, &s.title);
                 }
                 "approve" => {
                     let project = picture.project(&s.project).ok_or("This project is no longer on the Board")?;
@@ -225,23 +315,23 @@ impl Chief {
             } else {
                 add(&s.project, &s.title, &format!("chief-{}", s.id))
             };
-            match delivered {
-                Ok(()) => self.change(|state| {
-                    let suggestion = state.suggestions.iter_mut().find(|one| one.id == s.id).ok_or("The suggestion is no longer available")?;
-                    suggestion.status = "approved".into();
-                    Ok(Self::receipt(state, &command.request, json!({ "status": "approved" })))
-                }).unwrap_or_else(|_| previous.clone()),
-                Err(Delivery::NotSent(reason)) => self.change(|state| {
-                    let suggestion = state.suggestions.iter_mut().find(|one| one.id == s.id).ok_or("The suggestion is no longer available")?;
-                    suggestion.status = "waiting".into();
-                    suggestion.decided_at = 0;
-                    suggestion.decision_reason.clone_from(&reason);
-                    Ok(Self::receipt(state, &command.request, json!({ "status": "waiting", "reason": reason })))
-                }).unwrap_or_else(|_| previous.clone()),
-                Err(Delivery::Uncertain) => previous,
-            }
+            if matches!(delivered, Err(Delivery::Uncertain)) { previous }
+            else { self.action(|state| {
+                let suggestion = state.suggestions.iter_mut().find(|one| one.id == s.id).ok_or("The suggestion is no longer available")?;
+                let reply = match delivered {
+                    Ok(()) => { suggestion.status = "approved".into(); json!({ "status": "approved" }) }
+                    Err(Delivery::NotSent(reason)) => {
+                        suggestion.status = "waiting".into();
+                        suggestion.decided_at = 0;
+                        suggestion.decision_reason.clone_from(&reason);
+                        json!({ "status": "waiting", "reason": reason })
+                    }
+                    Err(Delivery::Uncertain) => unreachable!(),
+                };
+                Ok(Self::receipt(state, &command.request, reply))
+            }).unwrap_or(previous) }
         } else { previous };
-        let _ = self.write_diary();
+        let _ = self.flush_diary_if_on();
         Ok(result)
     }
 
@@ -259,7 +349,8 @@ impl Chief {
     }
 
     fn edit_brain(&self, command: &Action, picture: &Picture) -> Result<Value, String> {
-        self.external_checked(&command.request, |_| {
+        self.external_checked(&command.request, true, |_| {
+            if command.action != "add" && command.revision.is_empty() { return Err(super::UPDATE_BOARD.into()); }
             if !owner_scope(&command.scope, picture) { return Err("No such brain section".into()); }
             if !matches!(command.action.as_str(), "add" | "edit" | "remove") { return Err("Choose add, edit or remove".into()); }
             if command.action != "remove" && !brain::valid_entry(command.text.as_deref().unwrap_or_default().trim(), &command.kind,
@@ -281,14 +372,15 @@ impl Chief {
                 until: command.until.clone().unwrap_or_default(), ..brain::Entry::default() })?;
             if let Some(entry) = removed {
                 state.lesson_evidence.remove(&entry.id);
-                reading::suppress(&mut state.removed_notes, &entry.scope, &entry.text);
+                reading::suppress(&mut state.removed_notes, &mut state.removed_at, &entry.scope, &entry.text);
             }
             Ok(())
         })
     }
 
     fn review_note(&self, command: &Action, picture: &Picture) -> Result<Value, String> {
-        self.external_checked(&command.request, |state| {
+        self.external_checked(&command.request, true, |state| {
+            if command.revision.is_empty() { return Err(super::UPDATE_BOARD.into()); }
             let note = state.notes.iter().find(|n| n.id == command.id).ok_or(super::CHANGED)?;
             super::check_revision(&command.revision, &note.revision())?;
             if !matches!(command.action.as_str(), "edit" | "keep" | "remove") { return Err("Choose keep, edit or remove".into()); }
@@ -324,9 +416,16 @@ impl Chief {
                             until: until.into(), ..brain::Entry::default() })?;
                         note.id.clone()
                     };
-                    if kind == "lesson" { state.lesson_evidence.entry(kept).or_default().extend(note.evidence_keys.iter().cloned()); }
+                    if kind == "lesson" {
+                        let keys = state.lesson_evidence.entry(kept.clone()).or_default();
+                        for key in &note.evidence_keys {
+                            if !keys.contains(key) { keys.push(key.clone()); }
+                        }
+                        if keys.len() > 512 { keys.drain(..keys.len() - 512); }
+                        state.lesson_at.insert(kept, crate::now_ms());
+                    }
                 }
-                "remove" => { reading::suppress(&mut state.removed_notes, &note.scope, &note.text); }
+                "remove" => { reading::suppress(&mut state.removed_notes, &mut state.removed_at, &note.scope, &note.text); }
                 _ => return Err("Choose keep, edit or remove".into()),
             }
             state.notes.remove(index);
@@ -335,10 +434,15 @@ impl Chief {
     }
 
     fn estimate_learning(&self, command: Action) -> Result<Value, String> {
-        if let Some(old) = Self::repeat(&self.state()?, &command.request)? { return Ok(old); }
+        self.require_on()?;
+        {
+            let _lock = self.lock_state()?;
+            self.require_on()?;
+            if let Some(old) = Self::repeat(&self.state()?, &command.request)? { return Ok(old); }
+        }
         let plan = learn::preview(self, learn::job(command.folders, command.cap)?)?;
         let answer = plan.view();
-        self.change(|state| {
+        self.action(|state| {
             if let Some(old) = Self::repeat(state, &command.request)? { return Ok(old); }
             state.learning_plans.retain(|p| p.valid_at(crate::now_ms()));
             if state.learning_plans.len() >= 16 { state.learning_plans.remove(0); }
@@ -348,9 +452,8 @@ impl Chief {
     }
 
     fn queue_learning(&self, command: Action) -> Result<Value, String> {
-        self.change(|state| {
+        self.action(|state| {
             if let Some(old) = Self::repeat(state, &command.request)? { return Ok(old); }
-            if !self.settings()?.on { return Err("Switch on the Chief before learning".into()); }
             let index = state.learning_plans.iter().position(|p| p.id() == command.estimate_id && p.valid_at(crate::now_ms()))
                 .ok_or("Get a learning estimate first")?;
             let plan = state.learning_plans.remove(index);
