@@ -5,7 +5,7 @@ struct ChiefSettingsView: View {
     @Environment(BoardModel.self) private var model
     @State var sample: ChiefConfiguration?
     @State private var draft = ChiefConfiguration()
-    @State private var times = ""
+    @State private var savedDraft = ChiefConfiguration()
     @State private var loaded = false
     @State private var sending = false
     @State private var problem: String?
@@ -14,8 +14,9 @@ struct ChiefSettingsView: View {
 
     init(sample: ChiefConfiguration? = nil) {
         self.sample = sample
-        _draft = State(initialValue: sample ?? ChiefConfiguration())
-        _times = State(initialValue: sample?.thinkAt.joined(separator: ", ") ?? "")
+        let initial = sample ?? ChiefConfiguration()
+        _draft = State(initialValue: initial)
+        _savedDraft = State(initialValue: initial)
         _loaded = State(initialValue: sample != nil)
     }
 
@@ -27,52 +28,38 @@ struct ChiefSettingsView: View {
 
     var body: some View {
         if let chief = model.board.chief {
-            Form {
+            Screen(title: "Chief settings") {
                 if let problem {
-                    Section {
-                        Text(problem).foregroundStyle(Look.warn)
-                        if !loaded { Button("Try again") { Task { await load() } } }
-                    }
+                    AlertBanner(text: problem)
+                    if !loaded { Button("Try again") { Task { await load() } }.buttonStyle(.glass) }
                 }
-                Section("Chief of staff") {
-                    Toggle("Watch my projects", isOn: $draft.on).disabled(!loaded || sending)
-                    LabeledContent("Who pays", value: chief.payer)
-                    LabeledContent("Today", value: "\(chief.runsToday) of \(chief.dailyRuns) runs · \(chiefCost(chief.dollarsToday))")
-                    LabeledContent("This month", value: chief.runsThisMonth.map { "\($0) runs · \(chiefCost(chief.dollarsThisMonth))" } ?? chiefCost(chief.dollarsThisMonth))
+                if saved { Text("Settings saved.").font(.subheadline).foregroundStyle(Look.ok) }
+
+                SplitColumns {
+                    statusSection(chief)
+                    scheduleSection
+                    limitsSection
+                } right: {
+                    sitesSection(chief)
+                    #if os(macOS)
+                    learningSection(chief)
+                    ChiefKeySettings(chief: chief)
+                    #endif
                 }
-                Section("Schedule") {
-                    TextField("Daily brief (HH:MM)", text: $draft.briefAt)
-                    TextField("Thinking times (comma-separated)", text: $times)
-                    TextField("Quiet hours start (HH:MM)", text: $draft.quiet[0])
-                    TextField("Quiet hours end (HH:MM)", text: $draft.quiet[1])
-                }.disabled(!loaded || sending)
-                Section("Limits") {
-                    TextField("Runs per day", value: $draft.dailyRuns, format: .number)
-                    TextField("Dollars per day", value: $draft.dailyDollars, format: .number)
-                    TextField("Dollars per run", value: $draft.runDollars, format: .number)
-                }.disabled(!loaded || sending)
-                Section("Public sites") {
-                    ForEach(draft.sites.indices, id: \.self) { index in siteRow(index, health: chief.sites) }
-                    Button("Add site") {
-                        var site = ChiefSite()
-                        site.project = model.board.projects.first?.id ?? ""
-                        editingSite = SiteEdit(site: site)
-                    }.disabled(model.board.projects.isEmpty)
-                }.disabled(!loaded || sending)
+            } trailing: {
                 #if os(macOS)
-                Section("Learning") {
-                    NavigationLink("Learn from history") { ChiefHistoryView() }.disabled(!chief.on)
-                    if let learning = chief.learning { ChiefLearningStatus(learning: learning) }
-                }
-                ChiefKeySettings(chief: chief)
+                Button("Save", action: save).buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.small)
+                    .disabled(sending || !loaded)
                 #endif
-                Section {
-                    Button("Save Chief settings", action: save).disabled(sending || !loaded)
-                    if saved { Text("Settings saved.").font(.subheadline).foregroundStyle(Look.ok) }
+            }
+            .navigationTitle("Chief settings").toolbarTitleDisplayModeInline()
+            #if os(iOS)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", action: save).disabled(sending || !loaded)
                 }
             }
-            .formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
-            .navigationTitle("Chief settings").toolbarTitleDisplayModeInline()
+            #endif
             .task { await load() }
             .sheet(item: $editingSite) { edit in
                 ChiefSiteEditor(site: edit.site, editing: edit.index != nil) { value in
@@ -85,42 +72,213 @@ struct ChiefSettingsView: View {
         }
     }
 
+    private func statusSection(_ chief: ChiefSnapshot) -> some View {
+        OpenSection("Status") {
+            OpenList(rowPadding: 9) {
+                Toggle(isOn: Binding { draft.on } set: { on in toggleOn(on) }) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Watch my projects").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                        Text("Daily brief and suggested next steps").font(.caption).foregroundStyle(Look.ink3)
+                    }
+                }
+                .disabled(!loaded || sending)
+                labeled("Who pays", chief.payer)
+                labeled("Today", "\(chief.runsToday) of \(chief.dailyRuns) checks, \(chiefCost(chief.dollarsToday))")
+                labeled("This month", chief.runsThisMonth.map { "\($0) checks, \(chiefCost(chief.dollarsThisMonth))" } ?? chiefCost(chief.dollarsThisMonth))
+            }
+        } trailing: {
+            Text("Saves at once").font(.caption).foregroundStyle(Look.ink3)
+        }
+    }
+
+    private var scheduleSection: some View {
+        OpenSection("Schedule") {
+            OpenList(rowPadding: 8) {
+                timePicker("Daily brief", binding: Binding { timeDate(draft.briefAt) } set: { draft.briefAt = timeText($0) })
+                timePicker("Quiet from", binding: Binding { timeDate(draft.quiet[0]) } set: { draft.quiet[0] = timeText($0) })
+                timePicker("Quiet until", binding: Binding { timeDate(draft.quiet[1]) } set: { draft.quiet[1] = timeText($0) })
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Check-in times").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                        Spacer()
+                        Button("Add time", systemImage: "plus") { draft.thinkAt.append("15:00") }
+                            .buttonStyle(.borderless).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
+                    }
+                    ForEach(draft.thinkAt.indices, id: \.self) { index in
+                        HStack {
+                            DatePicker("Check-in \(index + 1)", selection: Binding { timeDate(draft.thinkAt[index]) } set: { draft.thinkAt[index] = timeText($0) }, displayedComponents: .hourAndMinute)
+                                .labelsHidden()
+                            Spacer()
+                            Button("Remove", role: .destructive) { draft.thinkAt.remove(at: index) }
+                                .buttonStyle(.borderless).font(.footnote).foregroundStyle(Look.bad)
+                        }
+                    }
+                }
+            }
+            .disabled(!loaded || sending)
+        }
+    }
+
+    private var limitsSection: some View {
+        OpenSection("Limits") {
+            VStack(alignment: .leading, spacing: 6) {
+                OpenList(rowPadding: 8) {
+                    HStack {
+                        Text("Checks per day").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                        Spacer()
+                        Stepper(value: $draft.dailyRuns, in: 1...50) {
+                            Text("\(draft.dailyRuns)").monospacedDigit().foregroundStyle(Look.ink2)
+                        }
+                        .fixedSize()
+                    }
+                    moneyRow("Daily limit", value: $draft.dailyDollars)
+                    moneyRow("Limit per check", value: $draft.runDollars)
+                }
+                .disabled(!loaded || sending)
+                Text("The Chief pauses until tomorrow when a daily limit is reached.").font(.caption).foregroundStyle(Look.ink3)
+            }
+        }
+    }
+
+    private func sitesSection(_ chief: ChiefSnapshot) -> some View {
+        OpenSection("Public sites") {
+            if draft.sites.isEmpty {
+                Text("None added.").font(.subheadline).foregroundStyle(Look.ink3).padding(.vertical, 6)
+            } else {
+                OpenList(rowPadding: 9) {
+                    ForEach(draft.sites.indices, id: \.self) { index in siteRow(index, health: chief.sites) }
+                }
+                .disabled(!loaded || sending)
+            }
+        } trailing: {
+            Button("Add site", systemImage: "plus") {
+                var site = ChiefSite()
+                site.project = model.board.projects.first?.id ?? ""
+                editingSite = SiteEdit(site: site)
+            }
+            .buttonStyle(.borderless).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
+            .disabled(!loaded || sending || model.board.projects.isEmpty)
+        }
+    }
+
+    #if os(macOS)
+    private func learningSection(_ chief: ChiefSnapshot) -> some View {
+        OpenSection("Learning") {
+            OpenList(rowPadding: 9) {
+                NavigationLink(value: Spot.chiefHistory) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Learn from history").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                            Text("Read past sessions to draft preferences and lessons").font(.caption).foregroundStyle(Look.ink3)
+                        }
+                        Spacer()
+                        Chevron()
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain).disabled(!chief.on)
+                if let learning = chief.learning { ChiefLearningStatus(learning: learning) }
+            }
+        }
+    }
+    #endif
+
+    private func labeled(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+            Spacer(minLength: 8)
+            Text(value).font(.subheadline).foregroundStyle(Look.ink2).monospacedDigit()
+        }
+    }
+
+    private func timePicker(_ title: String, binding: Binding<Date>) -> some View {
+        HStack {
+            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+            Spacer()
+            DatePicker(title, selection: binding, displayedComponents: .hourAndMinute).labelsHidden()
+        }
+    }
+
+    private func moneyRow(_ title: String, value: Binding<Double>) -> some View {
+        HStack {
+            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+            Spacer()
+            TextField(title, value: value, format: .currency(code: "USD"))
+                .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                .frame(width: 96).monospacedDigit()
+        }
+    }
+
     private func siteRow(_ index: Int, health: [ChiefSite]) -> some View {
         let site = draft.sites[index]
         let status = health.first { $0.project == site.project && $0.url == site.url }
         return Button {
             editingSite = SiteEdit(index: index, site: site)
         } label: {
-            HStack(alignment: .top, spacing: OrivSpacing.small) {
+            HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: site.url).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
-                    Text(chiefScope(site.project, model)).font(.caption).foregroundStyle(Look.ink3)
-                    Text(siteStatus(status)).font(.subheadline).foregroundStyle(status?.state == "down" ? Look.warn : Look.ink2)
+                    Text(verbatim: site.url).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                    Text("\(chiefScope(site.project, model)), \(siteStatus(status))")
+                        .font(.caption).foregroundStyle(status?.state == "down" ? Look.warn : Look.ink3)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
                 Chevron()
             }
-        }.buttonStyle(.plain).accessibilityHint("Edits this public site")
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain).accessibilityHint("Edits this public site")
     }
 
     private func siteStatus(_ site: ChiefSite?) -> String {
         switch site?.state {
-        case "up": "Responding"
-        case "down": "Down"
-        default: "Waiting for a check"
+        case "up": "responding"
+        case "down": "down"
+        default: "waiting for a check"
         }
+    }
+
+    private func timeDate(_ text: String) -> Date {
+        let parts = text.split(separator: ":").compactMap { Int($0) }
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: .now)
+        comps.hour = parts.first ?? 8
+        comps.minute = parts.count > 1 ? parts[1] : 0
+        return Calendar.current.date(from: comps) ?? .now
+    }
+
+    private func timeText(_ date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", comps.hour ?? 8, comps.minute ?? 0)
     }
 
     private func load() async {
         if loaded { return }
         problem = nil
         do {
-            if let sample { draft = sample }
-            else { draft = try await model.chiefRead(ChiefConfiguration.self, "/v1/chief/settings") }
-            times = draft.thinkAt.joined(separator: ", ")
+            let config: ChiefConfiguration
+            if let sample { config = sample }
+            else { config = try await model.chiefRead(ChiefConfiguration.self, "/v1/chief/settings") }
+            draft = config
+            savedDraft = config
             loaded = true
         } catch {
             problem = error.localizedDescription
+        }
+    }
+
+    private func toggleOn(_ on: Bool) {
+        draft.on = on
+        sending = true
+        problem = nil
+        Task {
+            defer { sending = false }
+            do {
+                let result = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": on])
+                if result.ok != true { throw BoardError(text: result.reason.isEmpty ? "The Board could not confirm the change" : result.reason) }
+                savedDraft.on = on
+            } catch {
+                draft.on = savedDraft.on
+                problem = error.localizedDescription
+            }
         }
     }
 
@@ -128,13 +286,13 @@ struct ChiefSettingsView: View {
         sending = true
         saved = false
         problem = nil
-        draft.thinkAt = times.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let settings = draft
         Task {
             defer { sending = false }
             do {
                 let result = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: settings)
                 if result.ok != true { throw BoardError(text: result.reason.isEmpty ? "The Board could not confirm the settings change" : result.reason) }
+                savedDraft = settings
                 saved = true
             } catch {
                 problem = error.localizedDescription
@@ -187,27 +345,42 @@ struct ChiefKeySettings: View {
     @State private var key = ""
     @State private var waiting = false
     @State private var changed = ""
+    @State private var confirmRemove = false
 
     var body: some View {
-        Section("Claude API key") {
-            if model.canChangeClaudeKey {
-                LabeledContent("API key") {
-                    SecureField("Paste your key", text: $key)
-                        .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 320)
-                        .accessibilityLabel("Claude API key").disabled(waiting)
-                }.onDisappear { key = "" }
-                ChiefButtons {
-                    Button("Save key") {
-                        change(removing: false)
-                    }.disabled(waiting || key.isEmpty)
-                    if chief.whoPays == "key" { Button("Remove key", role: .destructive) { change(removing: true) }.disabled(waiting) }
+        OpenSection("Claude API key") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Status").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                    Spacer()
+                    Text(chief.whoPays == "key" ? "Key saved" : "Not set").font(.subheadline).foregroundStyle(Look.ink2)
                 }
-                if !changed.isEmpty { Text(changed).font(.subheadline).foregroundStyle(Look.ok) }
-            } else {
-                Text("Connect this Mac directly to the Board to change the key.").foregroundStyle(Look.ink2)
+                .padding(.vertical, 4)
+
+                if model.canChangeClaudeKey {
+                    HStack(spacing: 8) {
+                        SecureField("Paste your key", text: $key)
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Claude API key").disabled(waiting)
+                        Button("Save key") { change(removing: false) }
+                            .buttonStyle(.glass).disabled(waiting || key.isEmpty)
+                    }
+                    .onDisappear { key = "" }
+
+                    if chief.whoPays == "key" {
+                        Button("Remove key", role: .destructive) { confirmRemove = true }
+                            .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.bad).disabled(waiting)
+                    }
+                    if !changed.isEmpty { Text(changed).font(.footnote).foregroundStyle(Look.ok) }
+                } else {
+                    Text("Connect this Mac directly to the Board to change the key.").font(.subheadline).foregroundStyle(Look.ink2)
+                }
+                Text("Saved only on the Board's machine. Used instead of your Claude plan.")
+                    .font(.caption).foregroundStyle(Look.ink3)
             }
-            Text("The Board stores the key in ~/.oriv-board/claude.key on the machine where it runs.")
-                .font(.subheadline).foregroundStyle(Look.ink3)
+            .confirmationDialog("Remove the saved Claude API key?", isPresented: $confirmRemove, titleVisibility: .visible) {
+                Button("Remove key", role: .destructive) { change(removing: true) }
+            } message: { Text("The Chief will use your Claude plan instead.") }
         }
     }
 
@@ -231,25 +404,29 @@ struct ChiefLearningStatus: View {
     let learning: ChiefLearning
 
     var body: some View {
-        VStack(alignment: .leading, spacing: OrivSpacing.small) {
-            switch learning.status {
-            case "queued": Text("History review queued")
-            case "running": Text("Reviewing history")
-            case "done": Text("History review complete")
-            case "limited": Text("History budget reached")
-            case "failed", "stopped": Text("History review stopped")
-            default: Text("History review")
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            Text(statusText).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
             if learning.parts > 0 {
-                Text("\(learning.finishedParts) of \(learning.parts) parts · \(chiefCost(learning.dollars))")
-                    .font(.subheadline).foregroundStyle(Look.ink2)
+                Text("\(learning.finishedParts) of \(learning.parts) parts, \(chiefCost(learning.dollars))")
+                    .font(.footnote).foregroundStyle(Look.ink2).monospacedDigit()
                 if ["queued", "running"].contains(learning.status) {
                     Bar(part: Double(min(learning.finishedParts, learning.parts)) / Double(learning.parts))
                 }
             }
-            if !learning.problem.isEmpty { Text(learning.problem).font(.subheadline).foregroundStyle(Look.warn) }
-            if learning.status == "done" { Text("Review the new notes in the Chief.").font(.subheadline).foregroundStyle(Look.ink3) }
-        }.foregroundStyle(Look.ink)
+            if !learning.problem.isEmpty { Text(learning.problem).font(.footnote).foregroundStyle(Look.warn) }
+            if learning.status == "done" { Text("Review the new notes in the Chief.").font(.footnote).foregroundStyle(Look.ink3) }
+        }
+    }
+
+    private var statusText: String {
+        switch learning.status {
+        case "queued": "History review queued"
+        case "running": "Reviewing history"
+        case "done": "History review complete"
+        case "limited": "History budget reached"
+        case "failed", "stopped": "History review stopped"
+        default: "History review"
+        }
     }
 }
 
@@ -257,7 +434,7 @@ struct ChiefHistoryView: View {
     @Environment(BoardModel.self) private var model
     @State private var history: ChiefHistory?
     @State private var selected = Set<String>()
-    @State private var cap = 3.0
+    @State private var cap = 2.4
     @State private var offer: ChiefLearningOffer?
     @State private var confirmedOffer: ChiefLearningOffer?
     @State private var busy = false
@@ -271,72 +448,89 @@ struct ChiefHistoryView: View {
         let selected = Set(folders.map(\.id))
         _history = State(initialValue: sample)
         _selected = State(initialValue: selected)
+        _cap = State(initialValue: sampleEstimate?.capDollars ?? 2.4)
         _offer = State(initialValue: sampleEstimate.map {
-            ChiefLearningOffer(choice: ChiefLearningChoice(folders: selected, cap: 3.0), names: folders.map(\.folder), estimate: $0)
+            ChiefLearningOffer(choice: ChiefLearningChoice(folders: selected, cap: $0.capDollars), names: folders.map(\.folder), estimate: $0)
         })
     }
 
     var body: some View {
-        Screen(title: "Learn from history", width: 720) {
+        Screen(title: "Learn from history", lede: "Pick folders for the Chief to read. Every learned note waits for your approval.") {
             ProblemBar()
-            Text("Choose the folders you want the Chief to read. The scan stays on the Board. Selected human messages are filtered before Claude reads them, and learned notes wait for you.")
-                .foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
-            if let problem { Text(problem).foregroundStyle(Look.warn).askCard() }
+            if let problem { AlertBanner(text: problem) }
             if let report = model.board.chief?.learning {
-                SectionBox("History review") { ChiefLearningStatus(learning: report).solidCard() }
+                ChiefLearningStatus(learning: report).tonalBand()
             }
-            Button(history == nil ? "Scan local history" : "Scan again", action: scan).buttonStyle(.glass).disabled(busy || !model.chiefEnabled)
             if busy { ProgressView().controlSize(.small).accessibilityLabel("Reading history") }
-            if let history {
-                let folders = history.folders.filter { $0.messages > 0 && !$0.id.isEmpty }
-                if folders.isEmpty {
-                    Text("No eligible history found.").foregroundStyle(Look.ink2).solidCard()
-                } else {
-                    SectionBox("Choose folders") {
-                        Panel {
+
+            OpenSection("Choose folders") {
+                if let history {
+                    let folders = history.folders.filter { $0.messages > 0 && !$0.id.isEmpty }
+                    if folders.isEmpty {
+                        Text("No eligible history found.").font(.subheadline).foregroundStyle(Look.ink2).padding(.vertical, 8)
+                    } else {
+                        OpenList(rowPadding: 11) {
                             ForEach(folders) { folder in folderRow(folder) }
                         }
                     }
-                    SectionBox("Budget") {
-                        Panel {
-                            LabeledContent("Maximum dollars") {
-                                capField
+                } else {
+                    Text("Scan local history to see folders from Claude Code and Codex.").font(.subheadline).foregroundStyle(Look.ink2).padding(.vertical, 8)
+                }
+            } trailing: {
+                Button(history == nil ? "Scan local history" : "Scan again", action: scan)
+                    .buttonStyle(.glass).controlSize(.small).disabled(busy || !model.chiefEnabled)
+            }
+
+            if let history, !history.folders.filter({ $0.messages > 0 && !$0.id.isEmpty }).isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        Text("Spending limit").font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
+                        capField
+                        Spacer()
+                        Button("Estimate cost", action: price)
+                            .buttonStyle(.glass).controlSize(.small)
+                            .disabled(selected.isEmpty || busy || !model.chiefEnabled || cap <= 0)
+                    }
+
+                    if let offer, offer.choice == choice {
+                        let estimate = offer.estimate
+                        Rectangle().fill(Look.line).frame(height: 0.5)
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("About \(chiefCost(estimate.estimateDollars)), never more than \(chiefCost(estimate.capDollars))")
+                                    .font(Look.name).foregroundStyle(Look.ink).monospacedDigit()
+                                Text("\(estimate.messages) messages across \(selected.count) selected folders, in \(estimate.parts) parts")
+                                    .font(.footnote).foregroundStyle(Look.ink2).monospacedDigit()
                             }
-                            Button("Estimate cost", action: price).buttonStyle(.glass).disabled(selected.isEmpty || busy || !model.chiefEnabled || cap <= 0)
-                            if let offer, offer.choice == choice {
-                                let estimate = offer.estimate
-                                VStack(alignment: .leading, spacing: OrivSpacing.small) {
-                                    Text("About \(chiefCost(estimate.estimateDollars))").font(Look.name).foregroundStyle(Look.ink)
-                                    Text("Never more than \(chiefCost(estimate.capDollars)) · \(estimate.messages) messages in \(estimate.parts) parts")
-                                        .font(.subheadline).foregroundStyle(Look.ink2)
-                                    Button("Start learning") {
-                                        problem = nil
-                                        confirmedOffer = offer
-                                    }.mainButton()
-                                        .disabled(busy || !model.chiefEnabled || estimate.messages == 0 || estimate.estimateId.isEmpty ||
-                                                  ["queued", "running"].contains(model.board.chief?.learning?.status ?? ""))
-                                }
+                            Spacer(minLength: 8)
+                            Button("Start learning") {
+                                problem = nil
+                                confirmedOffer = offer
                             }
+                            .buttonStyle(.glassProminent).tint(Look.brandFill)
+                            .disabled(busy || !model.chiefEnabled || estimate.messages == 0 || estimate.estimateId.isEmpty
+                                      || ["queued", "running"].contains(model.board.chief?.learning?.status ?? ""))
                         }
                     }
                 }
+                .focusCard(padding: 20)
             }
         }
         .navigationTitle("Learn from history").toolbarTitleDisplayModeInline()
         .sheet(item: $confirmedOffer) { reviewed in
             NavigationStack {
-                VStack(alignment: .leading, spacing: OrivSpacing.medium) {
+                VStack(alignment: .leading, spacing: 14) {
                     Text(reviewed.summary).font(Look.name)
                     ScrollView {
-                        VStack(alignment: .leading, spacing: OrivSpacing.small) {
+                        VStack(alignment: .leading, spacing: 6) {
                             ForEach(Array(reviewed.names.enumerated()), id: \.offset) { _, name in
-                                Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                                Text(verbatim: name).font(.subheadline.monospaced()).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                             }
                         }
                     }
                     if let problem { Text(problem).foregroundStyle(Look.warn) }
                 }
-                .padding(OrivSpacing.large)
+                .padding(20)
                 .navigationTitle("Start learning from these folders?")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { confirmedOffer = nil }.disabled(busy) }
@@ -344,14 +538,17 @@ struct ChiefHistoryView: View {
                         Button("Start learning") { start(reviewed) }.disabled(busy || !model.chiefEnabled)
                     }
                 }
-            }.frame(minWidth: 520, minHeight: 300)
+            }
+            .frame(minWidth: 520, minHeight: 300)
         }
     }
 
     @ViewBuilder private var capField: some View {
         #if DEBUG
-        if drawing { Text(chiefCost(cap)).foregroundStyle(Look.ink2) }
-        else { editableCap }
+        if drawing {
+            Text(chiefCost(cap)).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink).monospacedDigit()
+                .padding(.horizontal, 10).padding(.vertical, 5).background(Look.band, in: .rect(cornerRadius: 8))
+        } else { editableCap }
         #else
         editableCap
         #endif
@@ -360,9 +557,9 @@ struct ChiefHistoryView: View {
     private var choice: ChiefLearningChoice { ChiefLearningChoice(folders: selected, cap: cap) }
 
     private var editableCap: some View {
-        TextField("Maximum dollars", value: $cap, format: .number)
+        TextField("Spending limit", value: $cap, format: .currency(code: "USD"))
             .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
-            .frame(maxWidth: 120).disabled(busy || !model.chiefEnabled).onChange(of: cap) { _, _ in offer = nil }
+            .frame(width: 100).disabled(busy || !model.chiefEnabled).onChange(of: cap) { _, _ in offer = nil }
     }
 
     private func folderRow(_ folder: ChiefHistory.Folder) -> some View {
@@ -371,13 +568,15 @@ struct ChiefHistoryView: View {
             if value { selected.insert(folder.id) } else { selected.remove(folder.id) }
             offer = nil
         }) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: folder.name).font(Look.name).foregroundStyle(Look.ink)
-                Text(verbatim: folder.folder).font(.caption).foregroundStyle(Look.ink3).fixedSize(horizontal: false, vertical: true)
-                Text("\(folder.provider) · \(folder.messages) messages · \(folder.first) to \(folder.last)")
-                    .font(.subheadline).foregroundStyle(Look.ink2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: folder.name).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
+                Text(verbatim: folder.folder).font(.caption.monospaced()).foregroundStyle(Look.ink3)
+                Text("\(folder.provider), \(folder.messages) messages, \(folder.first) to \(folder.last)")
+                    .font(.footnote).foregroundStyle(Look.ink2).monospacedDigit()
             }
-        }.toggleStyle(.checkbox).disabled(busy || !model.chiefEnabled).accessibilityLabel("Choose \(folder.name) from \(folder.provider)")
+        }
+        .toggleStyle(.checkbox).disabled(busy || !model.chiefEnabled)
+        .accessibilityLabel("Choose \(folder.name) from \(folder.provider)")
     }
 
     private func scan() {

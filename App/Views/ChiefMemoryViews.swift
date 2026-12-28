@@ -1,6 +1,77 @@
 import OrivDesign
 import SwiftUI
 
+func plainNoteSource(_ raw: String) -> String {
+    guard raw.hasPrefix("history:") else { return raw }
+    let trimmed = raw.dropFirst("history:".count).trimmingCharacters(in: .whitespaces)
+    let parts = trimmed.split(separator: " ", maxSplits: 1)
+    guard parts.count == 2 else { return "From \(trimmed)" }
+    let provider = parts[0].lowercased() == "claude" ? "Claude Code" : String(parts[0])
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withFullDate]
+    if let date = iso.date(from: String(parts[1])) {
+        let formatted = date.formatted(.dateTime.day().month(.abbreviated).year())
+        return "From \(provider), \(formatted)"
+    }
+    return "From \(provider), \(parts[1])"
+}
+
+/// Standalone raised note card used in Mac Chief 2-column suggestion grid.
+struct ChiefStandaloneNoteCard: View {
+    @Environment(BoardModel.self) private var model
+    var note: ChiefNote
+    @State private var editing: ChiefNote?
+    @State private var changing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(note.repeatsEntry == nil ? "Note to remember" : "This happened again")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Look.brand)
+                    Spacer(minLength: 8)
+                    if !note.from.isEmpty {
+                        Text(verbatim: plainNoteSource(note.from)).font(.caption).foregroundStyle(Look.ink3)
+                    }
+                }
+                Text(verbatim: note.text).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
+                Text("Saves to What the Chief knows").font(.footnote).foregroundStyle(Look.ink3)
+            }
+            if note.from.hasPrefix("history:") {
+                ForEach(Array(note.evidence.enumerated()), id: \.offset) { _, quote in
+                    Text("“\(quote.text)”").font(.footnote).italic().foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            ChiefButtons {
+                Button("Keep") { change(.note("keep", shown: note)) }
+                    .buttonStyle(.glassProminent).tint(Look.brandFill)
+                    .accessibilityLabel("Keep note: \(note.text)")
+                Button("Edit") { editing = note }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel("Edit note: \(note.text)")
+                Button("Remove", role: .destructive) { change(.note("remove", shown: note)) }
+                    .buttonStyle(.borderless).foregroundStyle(Look.bad)
+                    .accessibilityLabel("Remove note: \(note.text)")
+            }
+            .disabled(changing || !model.chiefEnabled)
+        }
+        .sheet(item: $editing) { shown in
+            ChiefMemoryEditor(title: "Edit note", text: shown.text, kind: shown.kind, until: shown.until) { text, kind, until in
+                try await model.reviewChiefNote(.note("edit", shown: shown, text: text, kind: kind, until: until))
+            }
+        }
+    }
+
+    private func change(_ command: ChiefCommand) {
+        guard !changing, model.chiefEnabled else { return }
+        changing = true
+        Task {
+            _ = await model.attempt(refreshAfter: false) { try await model.reviewChiefNote(command) }
+            changing = false
+        }
+    }
+}
+
 struct ChiefNotesGroup: View {
     @Environment(BoardModel.self) private var model
     var name: String
@@ -11,21 +82,15 @@ struct ChiefNotesGroup: View {
     @State private var shownNotes: [ChiefNote] = []
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: OrivSpacing.medium) {
-                ForEach(notes) { note in
-                    ChiefNoteRow(note: note)
-                    if note.id != notes.last?.id { Divider() }
-                }
-                if notes.count > 1 {
-                    Button("Keep all in \(name)") { shownNotes = notes; confirming = true }
-                        .buttonStyle(.glass).disabled(keeping || !model.chiefEnabled)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, OrivSpacing.medium)
-        } label: {
-            Text("\(name) · \(notes.count)").font(Look.name).foregroundStyle(Look.ink)
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(notes) { note in
+                ChiefStandaloneNoteCard(note: note).focusCard()
+            }
+            if notes.count > 1 {
+                Button("Keep all in \(name)") { shownNotes = notes; confirming = true }
+                    .buttonStyle(.glass).disabled(keeping || !model.chiefEnabled)
+            }
         }
-        .solidCard()
         .confirmationDialog("Keep \(shownNotes.count) notes in \(name)?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Keep these notes", action: keepGroup).disabled(!model.chiefEnabled)
         } message: { Text("The notes shown in this group will be saved together.") }
@@ -42,52 +107,11 @@ struct ChiefNotesGroup: View {
     }
 }
 
-private struct ChiefNoteRow: View {
-    @Environment(BoardModel.self) private var model
-    var note: ChiefNote
-    @State private var editing: ChiefNote?
-    @State private var changing = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: OrivSpacing.small) {
-            Text(note.repeatsEntry == nil ? note.kind.capitalized : "This happened again")
-                .font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
-            Text(verbatim: note.text).font(.body).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
-            if !note.from.isEmpty { Text(verbatim: note.from).font(.caption).foregroundStyle(Look.ink3) }
-            if note.from.hasPrefix("history:") {
-                ForEach(Array(note.evidence.enumerated()), id: \.offset) { _, quote in
-                    Text("“\(quote.text)”").font(.subheadline).italic().foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            ChiefButtons {
-                Button("Keep") { change(.note("keep", shown: note)) }.accessibilityLabel("Keep note: \(note.text)")
-                Button("Edit") { editing = note }.accessibilityLabel("Edit note: \(note.text)")
-                Button("Remove", role: .destructive) { change(.note("remove", shown: note)) }
-                    .accessibilityLabel("Remove note: \(note.text)")
-            }.disabled(changing || !model.chiefEnabled)
-        }
-        .sheet(item: $editing) { shown in
-            ChiefMemoryEditor(title: "Edit note to check", text: shown.text, kind: shown.kind, until: shown.until) { text, kind, until in
-                try await model.reviewChiefNote(.note("edit", shown: shown, text: text, kind: kind, until: until))
-            }
-        }
-    }
-
-    private func change(_ command: ChiefCommand) {
-        guard !changing, model.chiefEnabled else { return }
-        changing = true
-        Task {
-            _ = await model.attempt(refreshAfter: false) { try await model.reviewChiefNote(command) }
-            changing = false
-        }
-    }
-}
-
 struct ChiefBrainView: View {
     @Environment(BoardModel.self) private var model
     var sample: ChiefBrain?
     @State private var scope = "you"
-    @State private var entries: [ChiefMemory] = []
+    @State private var notes: [ChiefMemory] = []
     @State private var problem: String?
     @State private var loading = true
     @State private var editor: Editor?
@@ -96,76 +120,138 @@ struct ChiefBrainView: View {
 
     init(sample: ChiefBrain? = nil) {
         self.sample = sample
-        _entries = State(initialValue: sample?.entries.filter { $0.scope == "you" } ?? [])
+        _notes = State(initialValue: sample?.entries.filter { $0.scope == "you" } ?? [])
         _loading = State(initialValue: sample == nil)
     }
 
     struct Editor: Identifiable {
         var id = UUID()
-        var entry: ChiefMemory?
+        var note: ChiefMemory?
         let scope: String
     }
 
     var body: some View {
         if model.board.chief != nil {
-            Screen(title: "What it knows", width: 720) {
+            Screen(title: "What the Chief knows") {
                 ProblemBar()
-                Panel {
-                    Picker("About", selection: $scope) {
-                        Text("You").tag("you")
-                        Text("Lessons").tag("lessons")
-                        ForEach(model.board.projects) { Text($0.name).tag($0.id) }
+                scopePicker
+                if loading {
+                    ProgressView().accessibilityLabel("Reading notes")
+                } else if let problem {
+                    AlertBanner(text: problem)
+                } else if notes.isEmpty {
+                    Text("No notes saved here yet.").font(.subheadline).foregroundStyle(Look.ink2).padding(.vertical, 8)
+                } else {
+                    OpenList(rowPadding: 13) {
+                        ForEach(notes) { note in row(note) }
                     }
                 }
-                SectionBox(chiefScope(scope, model)) {
-                    if loading {
-                        ProgressView().accessibilityLabel("Reading the brain")
-                    } else if let problem {
-                        Text(problem).foregroundStyle(Look.warn).askCard()
-                    } else if entries.isEmpty {
-                        Text("Nothing saved here yet.").foregroundStyle(Look.ink2).solidCard()
-                    } else {
-                        Panel { ForEach(entries) { entry in row(entry) } }
-                    }
-                    Button("Add entry") { editor = Editor(scope: scope) }.buttonStyle(.glass).disabled(changing || loading || !model.chiefEnabled)
+            } trailing: {
+                #if os(macOS)
+                Button("Add note", systemImage: "plus") { editor = Editor(scope: scope) }
+                    .buttonStyle(.glass).controlSize(.small).disabled(changing || loading || !model.chiefEnabled)
+                #endif
+            }
+            .navigationTitle("What the Chief knows").toolbarTitleDisplayModeInline()
+            #if os(iOS)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Add note", systemImage: "plus") { editor = Editor(scope: scope) }
+                        .disabled(changing || loading || !model.chiefEnabled)
                 }
             }
-            .navigationTitle("What it knows").toolbarTitleDisplayModeInline()
+            #endif
             .task(id: scope) { await read(scope) }
             .refreshable { await read(scope) }
             .sheet(item: $editor) { item in
-                ChiefMemoryEditor(title: item.entry == nil ? "Add entry" : "Edit entry", text: item.entry?.text ?? "",
-                                  kind: item.entry?.kind ?? "fact", until: item.entry?.until ?? "") { text, kind, until in
-                    let command = item.entry.map { ChiefCommand.note("edit", shown: $0, text: text, kind: kind, until: until) }
+                ChiefMemoryEditor(title: item.note == nil ? "Add note" : "Edit note", text: item.note?.text ?? "",
+                                  kind: item.note?.kind ?? "fact", until: item.note?.until ?? "") { text, kind, until in
+                    let command = item.note.map { ChiefCommand.note("edit", shown: $0, text: text, kind: kind, until: until) }
                         ?? ChiefCommand(action: "add", text: text, kind: kind, scope: item.scope, until: until)
-                    try await changeEntry(command)
+                    try await changeNote(command)
                 }
             }
-            .confirmationDialog("Remove this entry?", isPresented: Binding { deleting != nil } set: { if !$0 { deleting = nil } },
-                                presenting: deleting) { entry in
-                Button("Remove entry", role: .destructive) {
-                    Task { _ = await model.attempt(refreshAfter: false) { try await changeEntry(.note("remove", shown: entry)) } }
+            .confirmationDialog("Remove this note?", isPresented: Binding { deleting != nil } set: { if !$0 { deleting = nil } },
+                                presenting: deleting) { note in
+                Button("Remove note", role: .destructive) {
+                    Task { _ = await model.attempt(refreshAfter: false) { try await changeNote(.note("remove", shown: note)) } }
                 }.disabled(!model.chiefEnabled)
-            } message: { entry in Text(verbatim: entry.text) }
+            } message: { note in Text(verbatim: note.text) }
         }
     }
 
-    private func row(_ entry: ChiefMemory) -> some View {
-        VStack(alignment: .leading, spacing: OrivSpacing.small) {
-            Text(entry.kind.capitalized).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
-            Text(verbatim: entry.text).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
-            if !entry.from.isEmpty { Text(verbatim: entry.from).font(.caption).foregroundStyle(Look.ink3) }
-            if entry.repeats > 0 {
-                Text("Happened again \(entry.repeats) \(entry.repeats == 1 ? "time" : "times")").font(.caption).foregroundStyle(Look.ink3)
+    private var scopePicker: some View {
+        HStack(spacing: 12) {
+            Text("About").font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink2)
+            #if os(macOS)
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    scopePill("You", id: "you")
+                    scopePill("Lessons", id: "lessons")
+                    ForEach(model.board.projects) { project in scopePill(project.name, id: project.id, dot: project.name) }
+                }
+                .padding(.vertical, 2)
             }
-            if !entry.until.isEmpty {
-                Text("Use until \(entry.until)").font(.caption).foregroundStyle(Look.ink3)
+            .scrollIndicators(.hidden)
+            #else
+            Spacer()
+            Picker("About", selection: $scope) {
+                Text("You").tag("you")
+                Text("Lessons").tag("lessons")
+                ForEach(model.board.projects) { Text($0.name).tag($0.id) }
             }
-            ChiefButtons {
-                Button("Edit") { editor = Editor(entry: entry, scope: entry.scope) }.accessibilityLabel("Edit entry: \(entry.text)")
-                Button("Remove", role: .destructive) { deleting = entry }.accessibilityLabel("Remove entry: \(entry.text)")
-            }.disabled(changing || !model.chiefEnabled)
+            .labelsHidden()
+            #endif
         }
+    }
+
+    private func scopePill(_ label: String, id: String, dot: String? = nil) -> some View {
+        let on = scope == id
+        return Button { withAnimation(.snappy) { scope = id } } label: {
+            HStack(spacing: 6) {
+                if let dot { ProjectDot(name: dot) }
+                Text(label).font(.subheadline.weight(.semibold)).foregroundStyle(on ? .white : Look.ink)
+            }
+            .padding(.horizontal, 13).padding(.vertical, 7).contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(on ? .regular.tint(Look.brandFill).interactive() : .regular.interactive(), in: .capsule)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func row(_ note: ChiefMemory) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(note.kind.capitalized).font(.system(.caption, design: .rounded, weight: .bold)).foregroundStyle(Look.brand)
+                if !note.from.isEmpty || !note.until.isEmpty {
+                    let parts = [note.from.isEmpty ? nil : plainNoteSource(note.from), note.until.isEmpty ? nil : "until \(note.until)"].compactMap(\.self)
+                    Text(verbatim: parts.joined(separator: ", ")).font(.caption).foregroundStyle(Look.ink3)
+                }
+                Spacer(minLength: 8)
+                #if os(macOS)
+                noteActions(note)
+                #endif
+            }
+            Text(verbatim: note.text).font(.body).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
+            if note.repeats > 0 {
+                Text("Happened again \(note.repeats) \(note.repeats == 1 ? "time" : "times")").font(.caption).foregroundStyle(Look.ink3)
+            }
+            #if os(iOS)
+            noteActions(note).padding(.top, 2)
+            #endif
+        }
+    }
+
+    private func noteActions(_ note: ChiefMemory) -> some View {
+        HStack(spacing: 12) {
+            Button("Edit") { editor = Editor(note: note, scope: note.scope) }
+                .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.ink2)
+                .accessibilityLabel("Edit note: \(note.text)")
+            Button("Remove", role: .destructive) { deleting = note }
+                .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.bad)
+                .accessibilityLabel("Remove note: \(note.text)")
+        }
+        .disabled(changing || !model.chiefEnabled)
     }
 
     private func read(_ chosen: String) async {
@@ -177,7 +263,7 @@ struct ChiefBrainView: View {
                 brain = try await model.chiefRead(ChiefBrain.self, "/v1/chief/brain", query: ["scope": chosen])
             }
             guard !Task.isCancelled, scope == chosen else { return }
-            entries = brain.entries.filter { $0.scope == chosen }
+            notes = brain.entries.filter { $0.scope == chosen }
             loading = false
         } catch {
             guard !Task.isCancelled, scope == chosen else { return }
@@ -186,7 +272,7 @@ struct ChiefBrainView: View {
         }
     }
 
-    private func changeEntry(_ command: ChiefCommand) async throws {
+    private func changeNote(_ command: ChiefCommand) async throws {
         guard model.chiefEnabled else { throw BoardError(text: BoardError.chiefOff) }
         guard !changing else { return }
         changing = true
@@ -206,21 +292,41 @@ private struct ChiefMemoryEditor: View {
     var title: String
     @State var text: String
     @State var kind: String
-    @State var until: String
+    @State var hasEndDate: Bool
+    @State var endDate: Date
     var save: (String, String, String) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var saving = false
     @State private var problem: String?
 
+    init(title: String, text: String, kind: String, until: String, save: @escaping (String, String, String) async throws -> Void) {
+        self.title = title
+        _text = State(initialValue: text)
+        _kind = State(initialValue: kind)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withFullDate]
+        if let parsed = iso.date(from: until) {
+            _hasEndDate = State(initialValue: true)
+            _endDate = State(initialValue: parsed)
+        } else {
+            _hasEndDate = State(initialValue: false)
+            _endDate = State(initialValue: Calendar.current.date(byAdding: .month, value: 1, to: .now) ?? .now)
+        }
+        self.save = save
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 if let problem { Text(problem).foregroundStyle(Look.warn) }
-                TextField("Entry", text: $text)
+                TextField("Note", text: $text, axis: .vertical).lineLimit(2...6)
                 Picker("Kind", selection: $kind) {
                     ForEach(["fact", "preference", "decision", "lesson"], id: \.self) { Text($0.capitalized).tag($0) }
                 }
-                TextField("Use until (YYYY-MM-DD, optional)", text: $until)
+                Toggle("Set end date", isOn: $hasEndDate)
+                if hasEndDate {
+                    DatePicker("Use until", selection: $endDate, displayedComponents: .date)
+                }
             }
             .disabled(saving).formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
             .navigationTitle(title).toolbarTitleDisplayModeInline()
@@ -237,6 +343,9 @@ private struct ChiefMemoryEditor: View {
     }
 
     private func commit() {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withFullDate]
+        let until = hasEndDate ? iso.string(from: endDate) : ""
         let draft = (text, kind, until)
         saving = true
         problem = nil

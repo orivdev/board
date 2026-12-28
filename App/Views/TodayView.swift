@@ -4,7 +4,7 @@ import SwiftUI
 struct TodayView: View {
     @Environment(BoardModel.self) private var model
     @State private var allNeeds = false
-    @State private var columns = 1
+    @State private var screenWidth: CGFloat = 0
 
     private var heading: String {
         let asks = model.board.needs.count
@@ -13,101 +13,362 @@ struct TodayView: View {
         return asks == 0 ? "Nothing needs you" : "\(asks < words.count ? words[asks] : "\(asks)") \(asks == 1 ? "thing needs" : "things need") you"
     }
 
+    private var macCap: Int {
+        #if os(macOS)
+        3
+        #else
+        2
+        #endif
+    }
+
     var body: some View {
         let board = model.board
         let start = Calendar.current.startOfDay(for: .now).timeIntervalSince1970 * 1000
         let worked = board.projects.filter { p in p.spans.contains { $0.count == 2 && $0[1] >= start } || p.shipped.contains { $0.at >= start } }
-        let working = board.projects.filter { $0.state == "running" }, waiting = board.projects.filter { $0.state == "waiting" }
-        let idle = board.projects.filter { !$0.isMoving && $0.state != "quiet" }
+        let working = board.projects.filter { $0.state == "running" }
+        let waiting = board.projects.filter { $0.state == "waiting" }
+        let quiet = board.projects.filter { !$0.isMoving }
         let shipped = board.projects.flatMap { p in p.shipped.filter { $0.at >= start }.map { (p, $0) } }.sorted { $0.1.at > $1.1.at }
-        // A phone shows less of each, so the day is close to the top.
-        let most = columns == 0 ? 2 : 3
-        Screen(title: heading, lede: [(working.count, "working"), (waiting.count, "waiting"), (idle.count, "idle")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")) {
+        let shownNeeds = allNeeds ? board.needs : Array(board.needs.prefix(macCap))
+        let workingMeta = [working.isEmpty ? nil : "\(working.count) working", waiting.isEmpty ? nil : "\(waiting.count) waiting"].compactMap(\.self).joined(separator: ", ")
+
+        Screen(
+            title: heading,
+            lede: board.needs.isEmpty ? "Your agents are working quietly." : nil
+        ) {
             ProblemBar()
-            if let chief = board.chief { ChiefTodayCard(chief: chief) }
-            Columns {
-                if !board.needs.isEmpty {
-                    SectionBox("Needs you") {
-                        ForEach(board.needs.prefix(allNeeds ? 50 : most)) { NeedRow(need: $0).askCard() }
-                        if board.needs.count > most { Button(allNeeds ? "Show fewer" : "Show all \(board.needs.count)") { withAnimation(.snappy) { allNeeds.toggle() } }.buttonStyle(.glass) }
+
+            if !board.needs.isEmpty {
+                FocusSheet {
+                    ForEach(shownNeeds) { need in NeedRow(need: need) }
+                    if board.needs.count > macCap {
+                        let rest = board.needs.count - macCap
+                        HStack {
+                            if !allNeeds {
+                                let names = board.needs.dropFirst(macCap).compactMap { model.project($0.project)?.name }
+                                let unique = Array(NSOrderedSet(array: names).compactMap { $0 as? String })
+                                Text(unique.isEmpty ? "\(rest) more waiting" : "\(rest) more: \(unique.joined(separator: ", "))")
+                                    .font(.subheadline).foregroundStyle(Look.ink2).lineLimit(2)
+                            }
+                            Spacer(minLength: 8)
+                            Button(allNeeds ? "Show fewer" : "Show all \(board.needs.count)") {
+                                withAnimation(.snappy) { allNeeds.toggle() }
+                            }
+                            .buttonStyle(.glass).controlSize(.small)
+                        }
                     }
                 }
-            } lead: {
-                if !worked.isEmpty { SectionBox("The day so far") { DayStrip(projects: worked) } trailing: { Freshness() } }
-            } main: {
-                if !working.isEmpty { SectionBox("Working now") { CardGrid(projects: working, columns: max(1, columns)) } }
-                if !waiting.isEmpty { SectionBox("Waiting", note: "For a background job or for an answer") { CardGrid(projects: waiting, columns: max(1, columns)) } }
-                if !idle.isEmpty { SectionBox("Idle") { Panel { ForEach(idle) { ProjectRow(project: $0) } } } }
-            } side: {
-                if !shipped.isEmpty { SectionBox("\(shipped.count) shipped today") { ShippedList(items: shipped, limit: 3) } }
             }
-            .onGeometryChange(for: Int.self) { $0.size.width > 900 ? 2 : $0.size.width > 500 ? 1 : 0 } action: { columns = $0 }
+
+            if let chief = board.chief { ChiefTodayCard(chief: chief) }
+
+            if working.count >= 5 {
+                OpenSection("Working") {
+                    WorkingList(working: working, waiting: waiting, twoColumns: screenWidth >= 700)
+                } trailing: {
+                    Text(workingMeta).font(.footnote).foregroundStyle(Look.ink3)
+                }
+                if !worked.isEmpty || !shipped.isEmpty {
+                    SplitColumns {
+                        if !worked.isEmpty {
+                            OpenSection("The day so far") { DayStrip(projects: worked) } trailing: { Freshness() }
+                        }
+                    } right: {
+                        if !shipped.isEmpty {
+                            OpenSection("Shipped today") { ShippedList(items: shipped, limit: 4) } trailing: {
+                                Text("\(shipped.count)").font(.footnote).foregroundStyle(Look.ink3).monospacedDigit()
+                            }
+                        }
+                    }
+                }
+            } else {
+                SplitColumns {
+                    if !working.isEmpty || !waiting.isEmpty {
+                        OpenSection("Working") {
+                            WorkingList(working: working, waiting: waiting, twoColumns: false)
+                        } trailing: {
+                            Text(workingMeta).font(.footnote).foregroundStyle(Look.ink3)
+                        }
+                    }
+                    if !quiet.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Quiet (\(quiet.count))").font(.system(.footnote, design: .rounded, weight: .semibold)).foregroundStyle(Look.ink3)
+                            Text(quiet.map(\.name).joined(separator: ", "))
+                                .font(.subheadline).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 2)
+                    }
+                } right: {
+                    if !worked.isEmpty {
+                        OpenSection("The day so far") { DayStrip(projects: worked) } trailing: { Freshness() }
+                    }
+                    if !shipped.isEmpty {
+                        OpenSection("Shipped today") { ShippedList(items: shipped, limit: 4) } trailing: {
+                            Text("\(shipped.count)").font(.footnote).foregroundStyle(Look.ink3).monospacedDigit()
+                        }
+                    }
+                }
+            }
+        } trailing: {
+            #if os(macOS)
+            HStack(spacing: 12) {
+                Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
+                if board.at > 0 { Text(board.at.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute()).monospacedDigit() }
+            }
+            .font(.subheadline.weight(.medium)).foregroundStyle(Look.ink3).padding(.top, 5)
+            #endif
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { screenWidth = $0 }
         .refreshable { await model.refresh() }
         .navigationTitle(Date.now.formatted(.dateTime.weekday(.wide).day().month(.wide))).toolbarTitleDisplayModeInline()
     }
 }
 
-/// When the picture was last read.
+private struct WorkingList: View {
+    var working: [Project]
+    var waiting: [Project]
+    var twoColumns: Bool
+
+    var body: some View {
+        let all = working + waiting
+        if twoColumns {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 36, alignment: .top), GridItem(.flexible(), spacing: 36, alignment: .top)], spacing: 0) {
+                ForEach(all) { project in
+                    VStack(spacing: 0) {
+                        workingRow(project).padding(.vertical, 9)
+                        Rectangle().fill(Look.line).frame(height: 0.5)
+                    }
+                }
+            }
+        } else {
+            OpenList(rowPadding: 10) {
+                ForEach(all) { workingRow($0) }
+            }
+        }
+    }
+
+    private func workingRow(_ project: Project) -> some View {
+        let isWaiting = project.state == "waiting"
+        return NavigationLink(value: Spot.project(project.id)) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                ProjectDot(name: project.name, hollow: isWaiting)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(project.name).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
+                    let desc = project.doing.isEmpty ? (isWaiting ? "Waiting for checks to finish" : project.line) : project.doing
+                    if !desc.isEmpty {
+                        Text(desc).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(2).multilineTextAlignment(.leading)
+                    }
+                }
+                Spacer(minLength: 8)
+                if isWaiting {
+                    Text("Waiting").font(.footnote).foregroundStyle(Look.ink3)
+                } else if let elapsed = activeDuration(project) {
+                    Text(elapsed.span).font(.footnote).foregroundStyle(Look.ink3).monospacedDigit()
+                } else if project.updatedAt > 0 {
+                    Ago(at: project.updatedAt)
+                }
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func activeDuration(_ project: Project) -> Double? {
+        guard let last = project.spans.last, last.count == 2 else { return nil }
+        let ms = last[1] - last[0]
+        return ms >= 60_000 ? ms : nil
+    }
+}
+
 struct Freshness: View {
     @Environment(BoardModel.self) private var model
     var body: some View {
-        if model.board.at > 0 { HStack(spacing: 3) { Text("Updated").font(.caption).foregroundStyle(Look.ink3); Ago(at: model.board.at) }.accessibilityElement(children: .combine) }
+        if model.board.at > 0 {
+            Text(model.board.at.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+                .font(.footnote).foregroundStyle(Look.ink3).monospacedDigit()
+        }
     }
 }
 
 struct NeedRow: View {
     @Environment(BoardModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
     var need: Need
     var showsProject = true
     @State private var chosen: [String: Set<String>] = [:]
     @State private var typed: [String: String] = [:]
+    @State private var expandedQuick = false
     @State private var sending = false
 
-    private var symbol: String {
+    private var badge: (String, Tag.Tone) {
         switch need.kind {
-        case "question": "questionmark.bubble"
-        case "machine": "internaldrive"
-        case "reply": "arrowshape.turn.up.left"
-        case "task": "checklist"
-        case "connection": "link"
-        default: "exclamationmark.triangle"
+        case "question":
+            let lower = need.title.lowercased() + " " + (need.questions.first?.question.lowercased() ?? "")
+            if need.quickQuestion != nil, lower.contains("allow") || lower.contains("permission") || lower.contains("delete") {
+                return ("Permission", .warn)
+            }
+            return ("Question", .warn)
+        case "reply": return ("Reply", .warn)
+        case "task": return ("Task", .plain)
+        default: return ("Attention", .warn)
         }
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: OrivSpacing.medium) {
-            Image(systemName: symbol).font(.title3).foregroundStyle(Look.warn).frame(width: 26).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: OrivSpacing.small) {
-                VStack(alignment: .leading, spacing: 2) {
-                    if showsProject, let name = model.project(need.project)?.name { Text(name).font(.subheadline.weight(.medium)).foregroundStyle(Look.warn) }
-                    Text(need.title).font(Look.name).foregroundStyle(Look.ink)
-                    if !need.detail.isEmpty { Text(need.detail.prefix(1).uppercased() + need.detail.dropFirst()).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(6) }
+        if need.kind == "machine" {
+            machineRow
+        } else {
+            standardRow
+        }
+    }
+
+    private var machineRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "internaldrive").foregroundStyle(Look.warn).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(need.title).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
+                if !need.detail.isEmpty { Text(need.detail).font(.footnote).foregroundStyle(Look.warn).monospacedDigit() }
+            }
+            Spacer(minLength: 8)
+            NavigationLink("See machines", value: Spot.machines).buttonStyle(.glass).controlSize(.small)
+        }
+    }
+
+    private var standardRow: some View {
+        let pending = model.pendingAnswers[need.id]
+        let problem = model.answerProblems[need.id]
+        let quick = need.quickQuestion
+        let session = model.project(need.project)?.sessions.first { $0.at == need.thread }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if showsProject, let name = model.project(need.project)?.name {
+                    ProjectDot(name: name)
+                    Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink2)
                 }
-                ForEach(need.questions) { question($0) }
-                if need.kind == "question", !need.questions.isEmpty {
-                    Button("Send answer") {
-                        sending = true
-                        Task {
-                            _ = await model.attempt { try await model.answer(need, answers) }
-                            sending = false
+                Tag(badge.0, tone: badge.1)
+                Spacer(minLength: 0)
+            }
+
+            if let pending {
+                undoContent(pending)
+            } else if let quick, !expandedQuick {
+                quickContent(quick)
+            } else {
+                fullContent(session: session)
+            }
+
+            if let problem, !problem.isEmpty {
+                Text(problem).font(.footnote).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder private func undoContent(_ pending: BoardModel.PendingAnswer) -> some View {
+        let prompt = need.questions.first?.question ?? need.title
+        Text(prompt).font(Look.name).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
+        TimelineView(.periodic(from: .now, by: 0.2)) { context in
+            let remaining = max(0, pending.deadline.timeIntervalSince(context.date))
+            let fraction = min(1, max(0, remaining / 5.0))
+            VStack(alignment: .leading, spacing: 10) {
+                Bar(part: pending.sending ? 1 : fraction, color: Look.brandFill, height: 3)
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Text(pending.sending ? "Sending: \(pending.label)…" : "Sending: \(pending.label)")
+                            .font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(Look.brandInk)
+                        if !pending.sending {
+                            Text("\(Int(ceil(remaining)))s").font(.caption.weight(.semibold)).foregroundStyle(Look.brand).monospacedDigit()
                         }
                     }
-                    .mainButton().disabled(sending || answers.count < need.questions.count)
-                }
-                let session = model.project(need.project)?.sessions.first { $0.at == need.thread }
-                if need.kind == "task", let project = model.project(need.project), let item = project.tasks.first(where: { need.id == "task:\($0.id)" }) {
-                    HStack {
-                        if let session { NavigationLink("Reply", value: session) } else if showsProject { NavigationLink("Open project", value: Spot.project(project.id)) }
-                        Button("Mark as done") { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } }
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Look.brandSheetSoft, in: .capsule)
+                    .overlay {
+                        if scheme == .dark { Capsule().strokeBorder(Look.brand.opacity(0.28), lineWidth: 1) }
                     }
-                    .buttonStyle(.glass)
-                } else if let session {
-                    NavigationLink(need.kind == "reply" ? "Reply" : "Open", value: session).buttonStyle(.glass)
-                } else if need.kind == "machine" {
-                    NavigationLink("See machines", value: Spot.machines).buttonStyle(.glass)
+                    Spacer(minLength: 8)
+                    if !pending.sending {
+                        Button("Undo") { model.undoQuickAnswer(need.id) }.buttonStyle(.glass)
+                    }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func quickContent(_ quick: (question: Question, options: [Question.Option])) -> some View {
+        Text(quick.question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                quickButtons(quick)
+                if quick.question.allowCustomAnswer != false {
+                    Button("Write an answer") { expandedQuick = true }
+                        .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.ink3)
+                }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) { quickButtons(quick) }
+                if quick.question.allowCustomAnswer != false {
+                    Button("Write an answer") { expandedQuick = true }
+                        .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.ink3)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func quickButtons(_ quick: (question: Question, options: [Question.Option])) -> some View {
+        Button(quick.options[0].label) { model.queueQuickAnswer(need, option: quick.options[0]) }
+            .buttonStyle(.glassProminent).tint(Look.brandFill)
+        Button(quick.options[1].label) { model.queueQuickAnswer(need, option: quick.options[1]) }
+            .buttonStyle(.glass)
+    }
+
+    @ViewBuilder private func fullContent(session: Session?) -> some View {
+        if !need.title.isEmpty, need.questions.first?.question != need.title {
+            Text(need.title).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
+        }
+        if !need.detail.isEmpty {
+            let text = need.detail.prefix(1).uppercased() + need.detail.dropFirst()
+            if need.kind == "reply" {
+                Text(text).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Look.inset, in: .rect(cornerRadius: 12))
+                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Look.line, lineWidth: 0.5) }
+            } else {
+                Text(text).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(5).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        ForEach(need.questions) { questionView($0) }
+
+        if need.kind == "question", !need.questions.isEmpty {
+            HStack(spacing: 10) {
+                Button("Send answer") {
+                    sending = true
+                    Task {
+                        _ = await model.attempt { try await model.answer(need, answers) }
+                        sending = false
+                    }
+                }
+                .buttonStyle(.glassProminent).tint(Look.brandFill)
+                .disabled(sending || answers.count < need.questions.count)
+                if expandedQuick {
+                    Button("Back") { expandedQuick = false }.buttonStyle(.borderless).foregroundStyle(Look.ink2)
+                }
+            }
+        } else if need.kind == "task", let project = model.project(need.project),
+                  let item = project.tasks.first(where: { need.id == "task:\($0.id)" }) {
+            HStack(spacing: 10) {
+                Button("Mark as done") { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } }
+                    .buttonStyle(.glassProminent).tint(Look.brandFill)
+                if let session {
+                    NavigationLink("Open chat", value: session).buttonStyle(.glass)
+                } else if showsProject {
+                    NavigationLink("Open project", value: Spot.project(project.id)).buttonStyle(.glass)
+                }
+            }
+        } else if let session {
+            NavigationLink(need.kind == "reply" ? "Reply" : "Open", value: session)
+                .buttonStyle(.glassProminent).tint(Look.brandFill)
         }
     }
 
@@ -126,9 +387,9 @@ struct NeedRow: View {
         return out
     }
 
-    @ViewBuilder private func question(_ question: Question) -> some View {
-        VStack(alignment: .leading, spacing: OrivSpacing.small) {
-            Text(question.question).font(.body).foregroundStyle(Look.ink)
+    @ViewBuilder private func questionView(_ question: Question) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
             ForEach(question.options ?? [], id: \.self) { option in
                 let value = option.value ?? option.label
                 let on = chosen[question.id]?.contains(value) == true
@@ -140,19 +401,29 @@ struct NeedRow: View {
                         typed[question.id] = ""
                     }
                 } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.small) {
-                        Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Look.brand : Look.ink3).accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(option.label).font(.body.weight(.semibold)).foregroundStyle(Look.ink)
-                            if let more = option.description, !more.isEmpty { Text(more).font(.subheadline).foregroundStyle(Look.ink3) }
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(on ? Look.brand : Look.ink3).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(option.label).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
+                            if let more = option.description, !more.isEmpty {
+                                Text(more).font(.footnote).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(on ? Look.brandSheetSoft : .clear, in: .rect(cornerRadius: 12))
+                    .overlay {
+                        if on, scheme == .dark { RoundedRectangle(cornerRadius: 12).strokeBorder(Look.brand.opacity(0.28), lineWidth: 1) }
+                    }
+                    .contentShape(.rect)
                 }
                 .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
             }
             if question.allowCustomAnswer != false {
-                TextField("Or write your own answer", text: Binding { typed[question.id] ?? "" } set: { typed[question.id] = $0 }, axis: .vertical).textFieldStyle(.roundedBorder)
+                TextField("Or write your own answer", text: Binding { typed[question.id] ?? "" } set: { typed[question.id] = $0 }, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
             }
         }
     }

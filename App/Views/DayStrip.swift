@@ -1,14 +1,14 @@
 import OrivDesign
 import SwiftUI
 
-/// The day as strands: thick where a project's agents worked, a ring where something shipped.
+/// The day as clean open strands directly on Look.canvas: bars where agents worked, hollow rings where something shipped.
 struct DayStrip: View {
     var projects: [Project]
     @State private var width: CGFloat = 0
-    @ScaledMetric(relativeTo: .subheadline) private var row: CGFloat = 34
+    @ScaledMetric(relativeTo: .subheadline) private var row: CGFloat = 26
 
-    private var wide: Bool { width > 560 }
-    private var label: CGFloat { wide ? 158 : 116 }
+    private var wide: Bool { width > 420 }
+    private var label: CGFloat { wide ? 96 : 84 }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -21,22 +21,11 @@ struct DayStrip: View {
                         .buttonStyle(.plain).accessibilityLabel(spoken(project, from: from))
                 }
                 hours(from: from, length: length)
-                key
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-        .solidCard()
     }
 
-    private var key: some View {
-        HStack(spacing: OrivSpacing.large) {
-            HStack(spacing: 6) { Capsule().fill(Look.ink3).frame(width: 20, height: 7); Text("Worked") }
-            HStack(spacing: 6) { ring(Look.ink3, 1); Text("Shipped") }
-        }
-        .font(.caption).foregroundStyle(Look.ink3).padding(.leading, label).padding(.top, OrivSpacing.medium).accessibilityHidden(true)
-    }
-
-    /// The hour the day's first work began, so a quiet night takes no room.
     private func start(_ now: Date) -> Date {
         let midnight = Calendar.current.startOfDay(for: now)
         let times = projects.flatMap { p in p.spans.compactMap(\.first) + p.shipped.map(\.at) }.map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -46,12 +35,9 @@ struct DayStrip: View {
 
     private func strand(_ project: Project, from: Date, length: Double) -> some View {
         let color = Look.hue(project.name)
-        return HStack(spacing: 0) {
-            HStack(spacing: OrivSpacing.small) {
-                if wide { ProjectTile(name: project.name, size: 22) }
-                Text(project.name).font(wide ? .subheadline.weight(.medium) : .caption.weight(.medium)).foregroundStyle(Look.ink).lineLimit(wide ? 1 : 2)
-            }
-            .padding(.trailing, OrivSpacing.small).frame(width: label, alignment: .leading)
+        return HStack(spacing: 10) {
+            Text(project.name).font(.footnote.weight(.medium)).foregroundStyle(Look.ink2)
+                .lineLimit(1).frame(width: label, alignment: .leading)
             GeometryReader { space in
                 let width = space.size.width
                 let place = { (time: Double) in min(1, max(0, (time / 1000 - from.timeIntervalSince1970) / length)) * width }
@@ -59,11 +45,10 @@ struct DayStrip: View {
                     Capsule().fill(Look.track).frame(height: 2)
                     ForEach(project.spans.filter { $0.count == 2 && $0[1] / 1000 >= from.timeIntervalSince1970 }, id: \.self) { span in
                         let start = place(span[0]), end = place(span[1])
-                        // A few minutes stay a dot, so they don't look like an hour.
-                        Capsule().fill(color.gradient).frame(width: max(7, end - start), height: 7).offset(x: min(start, width - 7))
+                        Capsule().fill(color).frame(width: max(6, end - start), height: 6).offset(x: min(start, width - 6))
                     }
                     ForEach(rings(project, from: from, place: place), id: \.x) { mark in
-                        let size: CGFloat = mark.count > 1 ? 16 : 12
+                        let size: CGFloat = mark.count > 1 ? 15 : 11
                         ring(color, mark.count).offset(x: min(max(0, mark.x - size / 2), width - size))
                     }
                 }
@@ -73,37 +58,38 @@ struct DayStrip: View {
         .frame(height: row).contentShape(.rect)
     }
 
-    /// Rings that would touch become one with a number in it.
     private func rings(_ project: Project, from: Date, place: (Double) -> CGFloat) -> [(x: CGFloat, count: Int)] {
         var out: [(x: CGFloat, count: Int)] = []
         for x in project.shipped.filter({ $0.at / 1000 >= from.timeIntervalSince1970 }).map({ place($0.at) }).sorted() {
-            if let last = out.last, x - last.x < 22 { out[out.count - 1].count += 1 } else { out.append((x, 1)) }
+            if let last = out.last, x - last.x < 20 { out[out.count - 1].count += 1 } else { out.append((x, 1)) }
         }
         return out
     }
 
     private func ring(_ color: Color, _ count: Int) -> some View {
-        Circle().fill(Look.surface).overlay { Circle().strokeBorder(color, lineWidth: 2.5) }.background { Circle().fill(Look.surface).padding(-1.5) }
-            .overlay { if count > 1 { Text("\(count)").font(.system(size: 9, weight: .bold)).foregroundStyle(Look.ink) } }
-            .frame(width: count > 1 ? 16 : 12, height: count > 1 ? 16 : 12)
+        Circle().fill(Look.canvas).overlay { Circle().strokeBorder(color, lineWidth: 2.5) }
+            .background { Circle().fill(Look.canvas).padding(-1.5) }
+            .overlay { if count > 1 { Text("\(count)").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Look.ink) } }
+            .frame(width: count > 1 ? 15 : 11, height: count > 1 ? 15 : 11)
     }
 
     private func hours(from: Date, length: Double) -> some View {
         let total = length / 3600
-        let step = total > (wide ? 14 : 8) ? 4 : total > (wide ? 7 : 4) ? 2 : 1
+        let step = total > (wide ? 12 : 8) ? 4 : total > (wide ? 6 : 4) ? 2 : 1
         return GeometryReader { space in
-            let width = space.size.width - label
+            let lead = label + 10
+            let width = max(1, space.size.width - lead)
             ForEach(Array(stride(from: 0, to: Int(total.rounded(.up)), by: step)), id: \.self) { hour in
                 let x = Double(hour) / total * width
-                // Leave room for "Now" at the end.
-                if x < width - 52 {
-                    Text(from.addingTimeInterval(Double(hour) * 3600), format: .dateTime.hour()).fixedSize().position(x: label + max(14, x), y: 8)
+                if x < width - 48 {
+                    Text(from.addingTimeInterval(Double(hour) * 3600), format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+                        .fixedSize().position(x: lead + max(16, x), y: 8)
                 }
             }
-            Text("Now").fontWeight(.semibold).fixedSize().position(x: label + width - 12, y: 8)
+            Text("Now").fontWeight(.semibold).foregroundStyle(Look.ink).fixedSize().position(x: lead + width - 12, y: 8)
         }
-        .font(.caption2).foregroundStyle(Look.ink3)
-        .frame(height: 16).padding(.top, 2).accessibilityHidden(true)
+        .font(.caption2).foregroundStyle(Look.ink3).monospacedDigit()
+        .frame(height: 16).padding(.top, 5).accessibilityHidden(true)
     }
 
     private func spoken(_ project: Project, from: Date) -> String {
@@ -114,35 +100,41 @@ struct DayStrip: View {
     }
 }
 
-/// What was merged or released, newest first.
+/// Merged or released work, resting directly on Look.canvas.
 struct ShippedList: View {
-    @Environment(BoardModel.self) private var model
     var items: [(Project, Shipped)]
     var showsProject = true
     var limit = 6
     @State private var all = false
 
     var body: some View {
-        Panel {
+        OpenList(rowPadding: 9) {
             ForEach(items.prefix(all ? 60 : limit), id: \.1.id) { project, item in
-                HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.medium) {
-                    Image(systemName: item.kind == "release" ? "shippingbox.fill" : "checkmark.circle.fill").foregroundStyle(Look.hue(project.name)).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(Look.ok).accessibilityHidden(true)
+                    Group {
                         if let url = URL(string: item.url), url.scheme == "https" {
                             Link(destination: url) {
-                                HStack(alignment: .firstTextBaseline) { Text(item.words).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink).lineLimit(2).multilineTextAlignment(.leading); Spacer(minLength: OrivSpacing.small); Away() }.contentShape(.rect)
+                                Text(item.words).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                                    .lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .help("Open on GitHub")
+                        } else {
+                            Text(item.words).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                                .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        HStack(spacing: 4) {
-                            if showsProject { Text(project.name).font(.caption).foregroundStyle(Look.ink3) }
-                            if item.kind == "release" { Text("released").font(.caption).foregroundStyle(Look.ink3) }
-                            Ago(at: item.at)
-                        }
+                    }
+                    if showsProject {
+                        Text(project.name).font(.caption).foregroundStyle(Look.ink3)
+                    } else {
+                        Ago(at: item.at)
                     }
                 }
             }
-            if items.count > limit { Button(all ? "Show fewer" : "Show all \(items.count)") { withAnimation(.snappy) { all.toggle() } }.buttonStyle(.borderless).font(.subheadline.weight(.medium)) }
+            if items.count > limit {
+                Button(all ? "Show fewer" : "Show all \(items.count)") { withAnimation(.snappy) { all.toggle() } }
+                    .buttonStyle(.borderless).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
+            }
         }
     }
 }

@@ -1,9 +1,8 @@
 import OrivDesign
 import SwiftUI
 
-/// The places in the app.
 enum Spot: Hashable {
-    case today, chief, chiefSettings, chiefBrain, chiefHistory, tasks, chat, projects, library, machines, project(String)
+    case today, chief, chiefSettings, chiefBrain, chiefHistory, tasks, chat, projects, library, machines, settings, project(String)
 
     #if os(macOS)
     static func main(hasChief: Bool) -> [Spot] {
@@ -14,8 +13,9 @@ enum Spot: Hashable {
         main(hasChief: false) + (hasChief ? [.chief] : [])
     }
     #else
-    /// A phone has room for five tabs. The library opens from Projects, where it's used.
-    static let main: [Spot] = [.today, .tasks, .chat, .projects, .machines]
+    static func phoneTabs(hasChief: Bool) -> [Spot] {
+        hasChief ? [.today, .chief, .tasks, .chat, .projects] : [.today, .tasks, .chat, .projects]
+    }
     #endif
 
     var title: String {
@@ -23,15 +23,20 @@ enum Spot: Hashable {
         case .today: "Today"
         case .chief: "Chief of staff"
         case .chiefSettings: "Chief settings"
-        case .chiefBrain: "What it knows"
+        case .chiefBrain: "What the Chief knows"
         case .chiefHistory: "Learn from history"
         case .tasks: "Tasks"
         case .chat: "Chat"
         case .projects, .project: "Projects"
         case .library: "Library"
         case .machines: "Machines"
+        case .settings: "Settings"
         }
     }
+
+    #if os(iOS)
+    var tabTitle: String { self == .chief ? "Chief" : title }
+    #endif
 
     var symbol: String {
         switch self {
@@ -40,8 +45,9 @@ enum Spot: Hashable {
         case .tasks: "checklist"
         case .chat: "bubble.left.and.text.bubble.right"
         case .projects, .project: "square.stack"
-        case .library: "swatchpalette"
+        case .library: "book.closed"
         case .machines: "desktopcomputer"
+        case .settings: "gearshape"
         }
     }
 }
@@ -58,12 +64,12 @@ struct RootView: View {
             switch model.phase {
             case .unpaired: ConnectView()
             case .connecting:
-                VStack(spacing: OrivSpacing.large) {
+                VStack(spacing: 16) {
                     ProgressView()
                     Text(model.problem ?? "Reaching the Board…").foregroundStyle(Look.ink2)
-                    if model.problem != nil { Button("Disconnect") { model.disconnect() } }
+                    if model.problem != nil { Button("Disconnect") { model.disconnect() }.buttonStyle(.glass) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity).background { Backdrop() }
+                .frame(maxWidth: .infinity, maxHeight: .infinity).background(Look.canvas.ignoresSafeArea())
             case .ready: places
             }
         }
@@ -75,38 +81,52 @@ struct RootView: View {
             await model.follow()
         }
         .alert("That didn't work", isPresented: Binding { model.notice != nil } set: { if !$0 { model.notice = nil } }) {} message: { Text(model.notice ?? "") }
-        .sheet(isPresented: $showSettings) { SettingsView() }
+        #if os(iOS)
+        .sheet(isPresented: $showSettings) { SettingsView(isSheet: true) }
+        #endif
     }
 
     @ViewBuilder private var places: some View {
         #if os(macOS)
         NavigationSplitView {
             List(selection: $spot) {
-                Section {
-                    ForEach(Spot.main(hasChief: model.board.chief != nil), id: \.self) { item in
-                        Label(item.title, systemImage: item.symbol).badge(item == .today ? model.board.needs.count : 0).tag(item)
+                Section("Now") {
+                    Label(Spot.today.title, systemImage: Spot.today.symbol)
+                        .badge(model.board.needs.count).tag(Spot.today)
+                    if let chief = model.board.chief {
+                        Label(Spot.chief.title, systemImage: Spot.chief.symbol)
+                            .badge(chief.on ? chief.waiting : 0).tag(Spot.chief)
                     }
                 }
-                Section("Projects") {
-                    ForEach(model.board.projects.filter { $0.state != "quiet" }) { project in
-                        HStack(spacing: OrivSpacing.small) {
-                            ProjectTile(name: project.name, size: 20)
-                            Text(project.name).lineLimit(1)
-                            Spacer()
-                            if project.state == "running" { Image(systemName: "circle.fill").font(.system(size: 7)).foregroundStyle(Look.hue(project.name)).accessibilityLabel("Working") } else if project.state == "waiting" { Image(systemName: "hourglass").font(.caption2).foregroundStyle(.tertiary).accessibilityLabel("Waiting") }
-                        }
-                        .tag(Spot.project(project.id))
-                    }
+                Section("Workspace") {
+                    Label(Spot.tasks.title, systemImage: Spot.tasks.symbol).tag(Spot.tasks)
+                    Label(Spot.chat.title, systemImage: Spot.chat.symbol).tag(Spot.chat)
+                    Label(Spot.projects.title, systemImage: Spot.projects.symbol)
+                        .badge(model.board.projects.count).tag(Spot.projects)
+                    Label(Spot.library.title, systemImage: Spot.library.symbol).tag(Spot.library)
+                    Label(Spot.machines.title, systemImage: Spot.machines.symbol)
+                        .badge(model.board.machines.count).tag(Spot.machines)
                 }
             }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
             .safeAreaInset(edge: .bottom) {
-                Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape").frame(maxWidth: .infinity, alignment: .leading) }
-                    .buttonStyle(.plain).foregroundStyle(Look.ink2).padding(OrivSpacing.large).keyboardShortcut(",")
+                VStack(spacing: 0) {
+                    Rectangle().fill(Look.line).frame(height: 0.5).padding(.horizontal, 12)
+                    Button { spot = .settings } label: {
+                        Label("Settings", systemImage: "gearshape")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(spot == .settings ? Look.brandSoft : .clear, in: .rect(cornerRadius: 9))
+                            .foregroundStyle(spot == .settings ? Look.brandInk : Look.ink2)
+                    }
+                    .buttonStyle(.plain).padding(12).keyboardShortcut(",")
+                }
             }
         } detail: {
             NavigationStack(path: path(spot ?? .today)) {
-                root(spot ?? .today).navigationDestination(for: Spot.self) { root($0) }.navigationDestination(for: Session.self) { SessionView(session: $0) }
+                root(spot ?? .today)
+                    .navigationDestination(for: Spot.self) { root($0) }
+                    .navigationDestination(for: Session.self) { SessionView(session: $0) }
             }
             .id(spot)
         }
@@ -116,17 +136,26 @@ struct RootView: View {
         }
         #else
         TabView(selection: Binding { spot ?? .today } set: { spot = $0 }) {
-            ForEach(Spot.main, id: \.self) { item in
-                Tab(item.title, systemImage: item.symbol, value: item) {
+            ForEach(Spot.phoneTabs(hasChief: model.board.chief != nil), id: \.self) { item in
+                Tab(item.tabTitle, systemImage: item.symbol, value: item) {
                     NavigationStack(path: path(item)) {
                         root(item)
                             .navigationDestination(for: Spot.self) { root($0) }
                             .navigationDestination(for: Session.self) { SessionView(session: $0) }
-                            .toolbar { if item == .today { ToolbarItem { Button("Settings", systemImage: "gearshape") { showSettings = true } } } }
+                            .toolbar {
+                                if item == .today {
+                                    ToolbarItem(placement: .primaryAction) {
+                                        Button("Settings", systemImage: "gearshape") { showSettings = true }
+                                    }
+                                }
+                            }
                     }
                 }
-                .badge(item == .today ? model.board.needs.count : 0)
+                .badge(item == .today ? model.board.needs.count : item == .chief ? (model.board.chief?.on == true ? model.board.chief?.waiting ?? 0 : 0) : 0)
             }
+        }
+        .onChange(of: model.board.chief != nil) { _, supported in
+            if !supported, spot == .chief { spot = .today }
         }
         #endif
     }
@@ -152,6 +181,7 @@ struct RootView: View {
         case .projects: ProjectsView()
         case .library: LibraryView()
         case .machines: MachinesView()
+        case .settings: SettingsView(isSheet: false)
         case .project(let id): ProjectView(id: id)
         }
     }
@@ -162,19 +192,18 @@ extension Session: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(at) }
 }
 
-/// Says when the picture may be old.
 struct ProblemBar: View {
     @Environment(BoardModel.self) private var model
     var body: some View {
         if let problem = model.problem {
-            HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.small) {
-                Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
-                Text(problem)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(Look.warn).accessibilityHidden(true)
+                Text(problem).font(.subheadline).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if model.board.at > 0 { Ago(at: model.board.at) }
             }
-            .font(.subheadline).foregroundStyle(Look.warn)
-            .padding(OrivSpacing.medium).background(Look.warnSoft, in: .rect(cornerRadius: Look.inner))
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .background(Look.warnSoft, in: .rect(cornerRadius: 16))
         }
     }
 }
