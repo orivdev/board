@@ -1,12 +1,37 @@
 import OrivDesign
 import SwiftUI
 
-func plainDate(_ raw: String) -> String {
-    let iso = ISO8601DateFormatter()
-    iso.formatOptions = [.withFullDate]
-    guard let date = iso.date(from: raw) else { return raw }
-    return date.formatted(.dateTime.day().month(.abbreviated).year())
+struct ChiefNoteDate {
+    var timeZone: TimeZone = .current
+
+    var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar
+    }
+
+    private var formatter: DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }
+
+    func parse(_ raw: String) -> Date? { formatter.date(from: raw) }
+    func encode(_ date: Date) -> String { formatter.string(from: date) }
+
+    func display(_ raw: String) -> String {
+        guard let date = parse(raw) else { return raw }
+        var style = Date.FormatStyle.dateTime.day().month(.abbreviated).year()
+        style.calendar = calendar
+        style.timeZone = timeZone
+        return date.formatted(style)
+    }
 }
+
+func plainDate(_ raw: String) -> String { ChiefNoteDate().display(raw) }
 
 func plainNoteSource(_ raw: String) -> String {
     guard raw.hasPrefix("history:") else { return raw }
@@ -277,6 +302,7 @@ private struct ChiefMemoryEditor: View {
     var save: (String, String, String) async throws -> Void
     @State private var busy = false
     @State private var problem: String?
+    private let noteDate: ChiefNoteDate
 
     private static let kinds = ["fact", "preference", "decision", "lesson"]
 
@@ -284,10 +310,11 @@ private struct ChiefMemoryEditor: View {
         self.title = title
         _text = State(initialValue: text)
         _kind = State(initialValue: Self.kinds.contains(kind) ? kind : "fact")
-        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withFullDate]
-        let parsed = iso.date(from: until)
+        let noteDate = ChiefNoteDate()
+        self.noteDate = noteDate
+        let parsed = noteDate.parse(until)
         _hasEndDate = State(initialValue: parsed != nil)
-        _endDate = State(initialValue: parsed ?? Calendar.current.date(byAdding: .month, value: 1, to: .now) ?? .now)
+        _endDate = State(initialValue: parsed ?? noteDate.calendar.date(byAdding: .month, value: 1, to: .now) ?? .now)
         self.save = save
     }
 
@@ -298,7 +325,10 @@ private struct ChiefMemoryEditor: View {
                 TextField("Note", text: $text, axis: .vertical).lineLimit(3...10)
                 Picker("Kind", selection: $kind) { ForEach(Self.kinds, id: \.self) { Text($0.capitalized).tag($0) } }
                 Toggle("Set an end date", isOn: $hasEndDate)
-                if hasEndDate { DatePicker("Keep until", selection: $endDate, displayedComponents: .date) }
+                if hasEndDate {
+                    DatePicker("Keep until", selection: $endDate, displayedComponents: .date)
+                        .environment(\.calendar, noteDate.calendar).environment(\.timeZone, noteDate.timeZone)
+                }
             }
             .disabled(busy || !model.chiefEnabled)
             .formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
@@ -320,8 +350,7 @@ private struct ChiefMemoryEditor: View {
         guard !busy, model.chiefEnabled else { return }
         busy = true; problem = nil
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withFullDate]
-        let untilString = hasEndDate ? iso.string(from: endDate) : ""
+        let untilString = hasEndDate ? noteDate.encode(endDate) : ""
         let chosenKind = kind
         Task {
             defer { busy = false }

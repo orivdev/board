@@ -238,6 +238,26 @@ struct Agent: Codable, Hashable, Sendable {
 }
 
 struct BoardSettings: Codable, Equatable, Sendable {
+    enum Change {
+        case chatAgent(Agent?), summaryAgent(String), autoSummaries(Bool)
+
+        var field: PartialKeyPath<BoardSettings> {
+            switch self {
+            case .chatAgent: \.chatAgent
+            case .summaryAgent: \.summaryAgent
+            case .autoSummaries: \.autoSummaries
+            }
+        }
+
+        func apply(to settings: inout BoardSettings) {
+            switch self {
+            case .chatAgent(let value): settings.chatAgent = value
+            case .summaryAgent(let value): settings.summaryAgent = value
+            case .autoSummaries(let value): settings.autoSummaries = value
+            }
+        }
+    }
+
     var chatAgent: Agent?
     var summaryAgent = "claude"
     var autoSummaries = false

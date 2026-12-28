@@ -43,7 +43,7 @@ import SwiftUI
         let mac = NSSize(width: 1280, height: 860)
         let connectView = AnyView(ConnectView(address: SampleBoard.address, code: "K7PM-4WQX").environment(normal))
         let chatView = ChatScreen(target: .board("main"), title: "All projects", sample: SampleBoard.chat)
-        let settingsView = SettingsView(isSheet: false, sampleSettings: normal.board.settings, sampleDevices: SampleBoard.devices)
+        let settingsView = SettingsView(isSheet: false, sampleDevices: SampleBoard.devices)
         let chiefSettings = ChiefSettingsView(sample: SampleBoard.chiefSettings)
         let chiefBrain = ChiefBrainView(sample: SampleBoard.chiefBrain)
         let chiefHistory = ChiefHistoryView(sample: SampleBoard.chiefHistory, sampleEstimate: SampleBoard.chiefEstimate)

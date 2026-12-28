@@ -67,7 +67,12 @@ struct ChiefSettingsView: View {
                 #endif
             }
             #if os(iOS)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(!canSave) } }
+            .toolbar {
+                if dirty {
+                    ToolbarItem(placement: .topBarLeading) { Button("Back", systemImage: "chevron.left", action: goBack) }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(!canSave) }
+            }
             #endif
             .task { await load() }
             .onChange(of: dirty, initial: true) { _, dirty in model.chiefSettingsDirty = dirty }
@@ -106,9 +111,12 @@ struct ChiefSettingsView: View {
                 SwitchRow(
                     title: "Watch my projects",
                     note: "Daily brief and suggested next steps",
-                    isOn: Binding { draft.on } set: { toggleOn($0) },
-                    disabled: !loaded || sending
+                    isOn: Binding { model.chiefEnabled } set: { toggleOn($0) },
+                    disabled: sending
                 )
+                if model.chiefSwitchUnclear {
+                    Text("The Board hasn't confirmed this change yet.").font(Look.secondary).foregroundStyle(Look.warn)
+                }
                 LabeledRow("Who pays", value: chief.payer)
                 LabeledRow("Today", value: "\(chief.runsToday) of \(chief.dailyRuns) checks, \(chiefCost(chief.dollarsToday))")
                 LabeledRow("This month", value: chief.runsThisMonth.map { "\($0) checks, \(chiefCost(chief.dollarsThisMonth))" } ?? chiefCost(chief.dollarsThisMonth))
@@ -259,14 +267,12 @@ struct ChiefSettingsView: View {
     }
 
     private func toggleOn(_ on: Bool) {
-        draft.on = on; sending = true; problem = nil
+        sending = true; problem = nil
         Task {
             defer { sending = false }
-            do {
-                let result = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": on])
-                if result.ok != true { throw BoardError(text: result.reason.isEmpty ? "The Board could not confirm the change" : result.reason) }
-                savedDraft.on = on
-            } catch { draft.on = savedDraft.on; problem = error.localizedDescription }
+            do { try await model.setChiefEnabled(on) }
+            catch is CancellationError {}
+            catch { problem = error.localizedDescription }
         }
     }
 
@@ -292,6 +298,8 @@ private struct ChiefSiteEditor: View {
     var editing: Bool
     var save: (ChiefSite?) -> Void
 
+    private var trimmedAddress: String { site.url.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -309,7 +317,11 @@ private struct ChiefSiteEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save(site) }.disabled(site.project.isEmpty || site.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Save") {
+                        var clean = site
+                        clean.url = trimmedAddress
+                        save(clean)
+                    }.disabled(site.project.isEmpty || trimmedAddress.isEmpty)
                 }
             }
         }
@@ -380,13 +392,15 @@ struct ChiefLearningStatus: View {
 
     private var statusText: String {
         let progress = learning.parts > 0 ? " (\(learning.finishedParts) of \(learning.parts))" : ""
-        let spent = learning.dollars > 0 ? ", \(chiefCost(learning.dollars)) spent" : ""
+        let spent = ", \(chiefCost(learning.dollars)) spent"
         return switch learning.status {
+        case "queued": "History learning is queued\(progress)\(spent)."
         case "running": "Learning from history\(progress)\(spent)."
-        case "done": "Finished reading history\(spent). Suggested notes wait in Chief of staff."
-        case "capped": "Stopped at the spending limit\(progress)\(spent)."
-        case "failed": "History learning stopped\(spent)."
-        default: "History learning."
+        case "done": "Finished reading history\(progress)\(spent). Suggested notes wait in Chief of staff."
+        case "limited": "Stopped at the spending limit\(progress)\(spent)."
+        case "stopped": "History learning stopped\(progress)\(spent)."
+        case "failed": "History learning failed\(progress)\(spent)."
+        default: "History learning\(progress)\(spent)."
         }
     }
 }
@@ -536,9 +550,7 @@ struct ChiefHistoryView: View {
     }
 
     private func canStart(_ reviewed: ChiefLearningOffer) -> Bool {
-        !busy && model.chiefEnabled && reviewed.choice == choice && reviewed.id == offer?.id &&
-        reviewed.estimate.messages > 0 && !reviewed.id.isEmpty &&
-        !["queued", "running"].contains(model.board.chief?.learning?.status ?? "")
+        !busy && reviewed.choice == choice && reviewed.id == offer?.id && model.canStartChiefLearning(reviewed)
     }
 
     private func start(_ reviewed: ChiefLearningOffer) {

@@ -82,6 +82,14 @@ struct RootView: View {
             #endif
             await model.follow()
         }
+        .onChange(of: model.phase) { _, phase in
+            guard phase == .unpaired else { return }
+            paths.removeAll()
+            spot = .today
+            showSettings = false
+            leavingFor = nil
+            confirmingLeave = false
+        }
         .alert("That didn't work", isPresented: Binding { model.notice != nil } set: { if !$0 { model.notice = nil } }) {} message: { Text(model.notice ?? "") }
         .confirmationDialog("Discard unsaved Chief settings?", isPresented: $confirmingLeave, titleVisibility: .visible) {
             Button("Discard changes", role: .destructive) {

@@ -35,6 +35,7 @@ pub struct Hub {
     tried: Mutex<BTreeMap<String, u64>>,
     /// Held while a chat starts, so two quick messages never open two threads.
     starting: Mutex<()>,
+    answering: Mutex<()>,
     /// When an app last asked for something.
     looked: AtomicU64,
     loops: Mutex<Vec<std::thread::Thread>>,
@@ -87,7 +88,6 @@ struct Saved {
     summary_costs: BTreeMap<String, f64>,
     /// Requests already carried out, so a repeated one is not done twice.
     requests: BTreeMap<String, u64>,
-    answer_receipts: BTreeMap<String, bool>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -151,6 +151,7 @@ impl Hub {
             saved: Mutex::new(store::load("board.json")),
             tried: Mutex::default(),
             starting: Mutex::new(()),
+            answering: Mutex::new(()),
             looked: AtomicU64::new(0),
             loops: Mutex::default(),
         }
@@ -369,30 +370,26 @@ impl Hub {
     }
 
     fn read_questions(&self) {
-        let asking: Vec<ThreadRef> = {
+        let asking: HashSet<ThreadRef> = {
             let live = self.live.lock().unwrap();
             live.threads.iter().flat_map(|(environment, threads)| {
                 threads.iter().filter(|t| t["waitingForInput"] == true).map(|t| ThreadRef { environment: environment.clone(), thread: text(&t["threadId"]) })
             }).collect()
         };
-        let mut found = HashMap::new();
+        self.live.lock().unwrap().questions.retain(|at, _| asking.contains(at));
         for at in asking {
-            let ask = |action: &str, request: Option<&str>| {
+            // Do not restore a question from an observation made before an answer.
+            let Ok(_answering) = self.answering.try_lock() else { return };
+            let known = self.live.lock().unwrap().questions.get(&at).cloned();
+            let found = pending_question(known, |action, request| {
                 let mut arguments = json!({ "action": action, "threadId": at.thread });
                 if let Some(request) = request { arguments["requestId"] = request.into(); }
-                self.call(&at.environment, "t3_pending_request", arguments).unwrap_or_default()
-            };
-            let list = ask("list", None);
-            let Some(request) = find_key(&list, "requestId").and_then(Value::as_str) else { continue };
-            if let Some(known) = self.live.lock().unwrap().questions.get(&at).filter(|(id, _)| id == request) {
-                found.insert(at, known.clone());
-                continue;
-            }
-            let detail = ask("read", Some(request));
-            let questions = find_key(&detail, "questions").and_then(Value::as_array).cloned().unwrap_or_default();
-            found.insert(at.clone(), (request.to_owned(), questions));
+                self.call(&at.environment, "t3_pending_request", arguments)
+            });
+            let mut live = self.live.lock().unwrap();
+            if let Some(question) = found { live.questions.insert(at, question); }
+            else { live.questions.remove(&at); }
         }
-        self.live.lock().unwrap().questions = found;
     }
 
     fn read_machines(&self) {
@@ -521,8 +518,7 @@ impl Hub {
                 let project = index.map(|i| projects[i].id.clone()).unwrap_or_default();
                 let updated = millis(&t["updatedAt"]);
                 let state = session_state(t);
-                if let Some((request, questions)) = live.questions.get(&at)
-                    && saved.answer_receipts.get(&answer_key(&at, request)) != Some(&true) {
+                if let Some((request, questions)) = live.questions.get(&at) {
                     needs.push(Need { id: request.clone(), kind: "question".into(), title: text(&t["title"]), detail: "Waiting for your answer".into(), project: project.clone(), thread: Some(at.clone()), questions: questions.clone(), request: request.clone() });
                 } else if state == "failed" && updated + DAY > now_ms() && t["settled"] != true {
                     needs.push(Need { id: format!("failed:{}:{updated}", at.thread), kind: "failed".into(), title: text(&t["title"]), detail: "Stopped because of an error".into(), project: project.clone(), thread: Some(at.clone()), ..Default::default() });
@@ -735,45 +731,19 @@ impl Hub {
     }
 
     pub fn answer(&self, at: &ThreadRef, request: &str, answers: &Value) -> Result<(), chief::Delivery> {
-        use chief::Delivery::{NotSent, Uncertain};
+        use chief::Delivery::NotSent;
         if at.thread.is_empty() || request.is_empty() || !answers.is_object() {
             return Err(NotSent("The question and its answers are required".into()));
         }
-        let key = answer_key(at, request);
-        {
-            let live = self.live.lock().unwrap();
-            let mut saved = self.saved.lock().unwrap();
-            match saved.answer_receipts.get(&key) {
-                Some(true) => return Ok(()),
-                Some(false) => return Err(Uncertain),
-                None => {}
-            }
-            if !live.questions.get(at).is_some_and(|(id, _)| id == request) {
-                return Err(NotSent("This question changed. Nothing was sent.".into()));
-            }
-            saved.answer_receipts.insert(key.clone(), false);
-            store::save("board.json", &*saved).map_err(|_| Uncertain)?;
-        }
+        let _answering = self.answering.lock().unwrap();
         let mut args = json!({ "action": "respond", "threadId": at.thread, "requestId": request, "answers": answers });
         if !at.environment.is_empty() { args["environmentId"] = at.environment.clone().into(); }
-        let result = self.t3.call_once("t3_pending_request", args);
-        let mut saved = self.saved.lock().unwrap();
-        match result {
-            Ok(_) => {
-                saved.answer_receipts.insert(key, true);
-                let _ = store::save("board.json", &*saved);
-                drop(saved);
-                let mut live = self.live.lock().unwrap();
-                if live.questions.get(at).is_some_and(|(id, _)| id == request) { live.questions.remove(at); }
-                Ok(())
-            }
-            Err(e) if e.refused_delivery() => {
-                saved.answer_receipts.remove(&key);
-                let _ = store::save("board.json", &*saved);
-                Err(NotSent(e.to_string()))
-            }
-            Err(_) => Err(Uncertain),
+        let result = answer_result(self.t3.call_once("t3_pending_request", args));
+        if result.is_ok() || matches!(&result, Err(NotSent(reason)) if reason == ANSWERED) {
+            let mut live = self.live.lock().unwrap();
+            if live.questions.get(at).is_some_and(|(id, _)| id == request) { live.questions.remove(at); }
         }
+        result
     }
 
     fn project(&self, id: &str) -> Result<Project, String> {
@@ -1054,11 +1024,41 @@ fn group_projects(live: &Live, moved: &BTreeMap<String, String>) -> Vec<Project>
     projects
 }
 
-/// Looks for a key anywhere in an answer, so small changes in T3 Code don't break the Board.
-fn answer_key(at: &ThreadRef, request: &str) -> String {
-    format!("{:x}", Sha256::digest(json!([at.environment, at.thread, request]).to_string()))
+const ANSWERED: &str = "This question was already answered. Open the chat to see.";
+
+fn answer_result(result: Result<Value, t3::Error>) -> Result<(), chief::Delivery> {
+    use chief::Delivery::{NotSent, Uncertain};
+    let Err(error) = result else { return Ok(()) };
+    let reason = error.to_string();
+    let reason = reason.strip_prefix("t3_pending_request: ").unwrap_or(&reason);
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("user-input request was already answered")
+        || (lower.contains("request") && lower.contains("is no longer pending")) {
+        Err(NotSent(ANSWERED.into()))
+    } else if reason == "HTTP 404 from T3 Code" {
+        Err(NotSent("T3 Code forgot its connection. Try answering again.".into()))
+    } else if error.refused_delivery() {
+        Err(NotSent(reason.into()))
+    } else {
+        Err(Uncertain)
+    }
 }
 
+fn pending_question(
+    known: Option<(String, Vec<Value>)>,
+    mut call: impl FnMut(&str, Option<&str>) -> Result<Value, t3::Error>,
+) -> Option<(String, Vec<Value>)> {
+    let Ok(list) = call("list", None) else { return known };
+    let request = find_key(&list, "requestId").and_then(Value::as_str)?;
+    if known.as_ref().is_some_and(|(id, _)| id == request) { return known; }
+    let Ok(detail) = call("read", Some(request)) else { return known };
+    match find_key(&detail, "questions").and_then(Value::as_array) {
+        Some(questions) if !questions.is_empty() => Some((request.into(), questions.clone())),
+        _ => known,
+    }
+}
+
+/// Looks for a key anywhere in an answer, so small changes in T3 Code don't break the Board.
 fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) => map.get(key).filter(|v| !v.is_null()).or_else(|| map.values().find_map(|v| find_key(v, key))),
@@ -1177,6 +1177,69 @@ How to work:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t3_refuses_a_second_different_answer() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let access = T3Access { url: format!("http://{}", server.server_addr()), token: "fixture".into(), ..Default::default() };
+        let peer = std::thread::spawn(move || {
+            for (method, answer) in [
+                ("initialize", None), ("notifications/initialized", None),
+                ("tools/call", Some("Publish")), ("tools/call", Some("Wait")),
+            ] {
+                let mut request = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert_eq!(body["method"], method);
+                let reply = match answer {
+                    Some(answer) => {
+                        assert_eq!(body["params"]["name"], "t3_pending_request");
+                        let args = &body["params"]["arguments"];
+                        assert_eq!(args["action"], "respond");
+                        assert_eq!(args["requestId"], "r");
+                        assert_eq!(args["answers"]["q"], answer);
+                        if answer == "Publish" { json!({ "structuredContent": { "ok": true } }) }
+                        else { json!({ "isError": true, "content": [{ "text": "The user-input request was already answered." }] }) }
+                    }
+                    None => json!({}),
+                };
+                request.respond(tiny_http::Response::from_string(json!({ "result": reply }).to_string())).unwrap();
+            }
+        });
+        let hub = Hub {
+            config: RwLock::default(), chief: chief::Chief::new(std::env::temp_dir()), t3: T3::new(access.clone()), access,
+            live: Mutex::default(), saved: Mutex::default(), tried: Mutex::default(), starting: Mutex::default(),
+            answering: Mutex::default(), looked: AtomicU64::default(), loops: Mutex::default(),
+        };
+        let at = ThreadRef { environment: "e".into(), thread: "t".into() };
+        assert!(hub.answer(&at, "r", &json!({ "q": "Publish" })).is_ok());
+        assert!(matches!(hub.answer(&at, "r", &json!({ "q": "Wait" })),
+            Err(chief::Delivery::NotSent(reason)) if reason == ANSWERED));
+        peer.join().unwrap();
+        assert!(matches!(answer_result(Err(t3::Error::Refused("Request r is no longer pending".into()))),
+            Err(chief::Delivery::NotSent(reason)) if reason == ANSWERED));
+    }
+
+    #[test]
+    fn question_poll_keeps_the_last_good_read_and_retries_incomplete_details() {
+        let known = Some(("r1".into(), vec![json!({ "question": "Earlier" })]));
+        let unavailable = || t3::Error::Other("Timed out".into());
+        assert_eq!(pending_question(known.clone(), |_, _| Err(unavailable())), known);
+        for result in [Err(unavailable()), Ok(json!({ "questions": [] }))] {
+            assert_eq!(pending_question(known.clone(), |action, request| match action {
+                "list" => Ok(json!({ "requests": [{ "requestId": "r2" }] })),
+                _ => { assert_eq!(request, Some("r2")); result.clone() }
+            }), known);
+        }
+        let refreshed = pending_question(known, |action, request| match action {
+            "list" => Ok(json!({ "requests": [{ "requestId": "r2" }] })),
+            _ => { assert_eq!(request, Some("r2")); Ok(json!({ "questions": [{ "question": "Current" }] })) }
+        });
+        assert_eq!(refreshed, Some(("r2".into(), vec![json!({ "question": "Current" })])));
+        assert_eq!(pending_question(refreshed, |action, _| {
+            assert_eq!(action, "list");
+            Ok(json!({ "requests": [] }))
+        }), None);
+    }
 
     #[test]
     fn project_summary_cost_is_counted_by_day_and_month() {

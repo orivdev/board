@@ -276,22 +276,15 @@ struct NeedRow: View {
 
             if let pending {
                 undoContent(pending)
+                questionLinks(session)
             } else if uncertain {
                 uncertainContent()
+                questionLinks(session, retry: true)
             } else if let quick, !expandedQuick {
-                quickContent(quick)
+                quickContent(quick, session: session)
             } else {
                 fullContent(session: session)
-            }
-
-            if need.kind == "question", let at = need.thread {
-                HStack {
-                    if (model.project(need.project)?.sessions.count ?? 0) > 1 {
-                        Text(session?.title ?? need.title).font(Look.small).foregroundStyle(Look.ink3)
-                    }
-                    NavigationLink("Open chat") { ChatScreen(target: .thread(at), title: session?.title ?? need.title) }
-                        .buttonStyle(.plain).font(Look.small.weight(.medium)).foregroundStyle(Look.brand)
-                }
+                questionLinks(session)
             }
 
             if let problem, !problem.isEmpty {
@@ -350,23 +343,43 @@ struct NeedRow: View {
         }
     }
 
-    @ViewBuilder private func quickContent(_ quick: (question: Question, options: [Question.Option])) -> some View {
-        let writeLink = Group {
-            if quick.question.allowCustomAnswer != false {
-                Button { expandedQuick = true } label: {
-                    Text("Write an answer")
-                        #if os(iOS)
-                        .frame(minHeight: 44).contentShape(.rect)
-                        #endif
-                }.buttonStyle(.plain).font(Look.small).foregroundStyle(Look.ink3)
+    @ViewBuilder private func questionLinks(_ session: Session?, writing: Bool = false, retry: Bool = false) -> some View {
+        if need.kind == "question", let at = need.thread {
+            HStack(spacing: 12) {
+                if writing {
+                    Button { expandedQuick = true } label: { questionLinkLabel("Write an answer") }
+                }
+                NavigationLink {
+                    ChatScreen(target: .thread(at), title: session?.title ?? need.title)
+                } label: { questionLinkLabel("Open chat") }
+                if retry {
+                    Button { model.answerAgain(need) } label: { questionLinkLabel("Answer again") }
+                }
+                if (model.project(need.project)?.sessions.count ?? 0) > 1 {
+                    Text(session?.title ?? need.title)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                        .layoutPriority(-1)
+                }
             }
+            .buttonStyle(.plain).font(Look.small).foregroundStyle(Look.ink3)
         }
+    }
+
+    private func questionLinkLabel(_ title: String) -> some View {
+        Text(title)
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+            #endif
+    }
+
+    @ViewBuilder private func quickContent(_ quick: (question: Question, options: [Question.Option]), session: Session?) -> some View {
+        let links = questionLinks(session, writing: quick.question.allowCustomAnswer != false)
         if wide {
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
                     headerRow
                     Text(quick.question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
-                    writeLink
+                    links
                 }
                 Spacer(minLength: 12)
                 HStack(spacing: 8) { quickButtons(quick, fullWidth: false) }.fixedSize()
@@ -379,7 +392,7 @@ struct NeedRow: View {
                 } else {
                     HStack(spacing: 10) { quickButtons(quick, fullWidth: true) }
                 }
-                writeLink
+                links
             }
         }
     }

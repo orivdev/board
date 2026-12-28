@@ -93,12 +93,11 @@ import Testing
 
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
-        let deadline = try #require(model.pendingAnswers[need.identity]?.deadline)
-        model.now = { deadline.addingTimeInterval(-0.001) }
+        clock.fireAll()
+        // The timer returned, but its MainActor task has yet to dispatch the answer.
         model.undoQuickAnswer(need.identity)
         #expect(model.pendingAnswers[need.identity] == nil)
 
-        clock.fireAll()
         await Task.yield()
         await Task.yield()
         #expect(await link.answers.isEmpty)
@@ -168,8 +167,8 @@ import Testing
         clock.fireAll()
         await waitUntil { await link.answers.count == 1 && !model.hasActiveAnswers }
 
-        // Stale snapshot still returned req-1, yet visibleNeeds hides it and another tap is ignored
-        #expect(model.board.needs.contains { $0.request == "req-1" })
+        // The stale snapshot returned req-1; another tap is still ignored.
+        #expect(model.board.needs.isEmpty)
         #expect(model.visibleNeeds.isEmpty)
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         #expect(model.pendingAnswers.isEmpty)
@@ -221,6 +220,30 @@ import Testing
         await model.submitAnswer(need, ["q1": .one("Wait")])
         #expect(model.isUncertainAnswer(need))
         #expect(await link.answers.isEmpty)
+    }
+
+    @Test func answerAgainOnlyClearsTheMarkUntilTheOwnerSends() async throws {
+        let link = AnswerFixtureLink(failError: URLError(.networkConnectionLost))
+        let (model, need) = makeModel(link: link, clock: FakeClock())
+        await model.submitAnswer(need, ["q1": .one("Publish")])
+        #expect(model.isUncertainAnswer(need))
+
+        await link.setError(nil)
+        model.answerAgain(need)
+        #expect(!model.isUncertainAnswer(need))
+        #expect(await link.calls == 1)
+        await model.submitAnswer(need, ["q1": .one("Wait")])
+        #expect(await link.calls == 2)
+        #expect(await link.answers.first?.answer == "Wait")
+    }
+
+    @Test func aPreDispatchRefusalKeepsTheAnswerAvailable() async {
+        let link = AnswerFixtureLink(failError: BoardError(text: "Sign in to iCloud in Settings first", outcome: .refused))
+        let (model, need) = makeModel(link: link, clock: FakeClock())
+        await model.submitAnswer(need, ["q1": .one("Publish")])
+        #expect(!model.isUncertainAnswer(need))
+        #expect(model.answerProblems[need.identity] == "Sign in to iCloud in Settings first")
+        #expect(model.visibleNeeds.first?.identity == need.identity)
     }
 
     // Point 19: going to background while a send is already running awaits that send.
@@ -352,6 +375,82 @@ import Testing
         #expect(await link.calls == 1)
     }
 
+    @Test func onlyAFreshSnapshotCanClearAnUncertainAnswerOnDisk() async throws {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let need = makeNeed(request: "req-1", options: [Question.Option(label: "Publish"), Question.Option(label: "Wait")])
+        var snapshot = Snapshot()
+        snapshot.needs = [need]
+        model.setSampleBoard(snapshot)
+
+        let sent = Task { await model.submitAnswer(need, ["q1": .one("Publish")]) }
+        await waitUntil { await link.started == 1 }
+        let older = Task { await model.refresh() }
+        await waitUntil { await link.started == 2 }
+        await link.fail(1, BoardError(text: "The Board did not answer", outcome: .unclear))
+        await sent.value
+        await link.reply(2, hub: "")
+        await older.value
+        #expect(model.isUncertainAnswer(need))
+        #expect(BoardModel(testLink: link, address: "fixture", storage: storage).isUncertainAnswer(need))
+
+        let newer = Task { await model.refresh() }
+        await waitUntil { await link.started == 3 }
+        await link.reply(3, hub: "")
+        await newer.value
+        #expect(!model.isUncertainAnswer(need))
+        #expect(!BoardModel(testLink: link, address: "fixture", storage: storage).isUncertainAnswer(need))
+    }
+
+    @Test func acknowledgedAnswerLeavesTheCachedSnapshotEvenWhenRefreshFails() async throws {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let need = makeNeed(request: "req-1", options: [Question.Option(label: "Publish"), Question.Option(label: "Wait")])
+        let fixture = try JSONSerialization.data(withJSONObject: ["needs": JSONSerialization.jsonObject(with: JSONEncoder().encode([need]))])
+        let refresh = Task { await model.refresh() }
+        await waitUntil { await link.started == 1 }
+        await link.reply(1, data: fixture)
+        await refresh.value
+
+        let sent = Task { await model.submitAnswer(need, ["q1": .one("Publish")]) }
+        await waitUntil { await link.started == 2 }
+        await link.reply(2, data: Data(#"{"ok":true}"#.utf8))
+        await waitUntil { await link.started == 3 }
+        await link.fail(3, BoardError(text: "The Board did not answer"))
+        await sent.value
+
+        let saved = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: storage.appending(path: "board.json")))
+        #expect(saved.needs.isEmpty)
+        #expect(!BoardModel(testLink: link, address: "fixture", storage: storage).isUncertainAnswer(need))
+    }
+
+    @Test func librarySaveThatFinishesAfterDisconnectLeavesTheLibraryEmpty() async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let library = Library(decisions: [Decision(id: "fixture", title: "Private note", text: "Keep", on: true)])
+        let save = Task { try await model.save(library) }
+        await waitUntil { await link.started == 1 }
+        model.disconnect()
+        await link.reply(1, hub: "")
+        _ = await save.result
+        #expect(model.board.library.decisions.isEmpty)
+    }
+
+    @Test func noteDateUsesTheSameDayAtMidnightInIndia() throws {
+        let timeZone = try #require(TimeZone(identifier: "Asia/Kolkata"))
+        let date = ChiefNoteDate(timeZone: timeZone)
+        let selected = try #require(ISO8601DateFormatter().date(from: "2026-12-27T19:00:00Z"))
+        #expect(date.encode(selected) == "2026-12-28")
+        let decoded = try #require(date.parse("2026-12-28"))
+        #expect(date.calendar.component(.day, from: decoded) == 28)
+        #expect(date.encode(decoded) == "2026-12-28")
+    }
+
     @Test func aReplacedQuestionWithTheSameRowIdCannotBeSubmitted() async {
         let clock = FakeClock()
         let link = AnswerFixtureLink()
@@ -371,12 +470,11 @@ import Testing
         let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage) }
         let model = BoardModel(testLink: link, address: "fixture", storage: storage)
-        var settings = BoardSettings()
-        settings.autoSummaries = true
-        model.saveLatestSettings(settings)
+        model.saveLatestSettings(.autoSummaries(true))
         await waitUntil { await link.choices == [true] }
-        settings.autoSummaries = false
-        model.saveLatestSettings(settings)
+        #expect(model.displayedSettings.autoSummaries)
+        model.saveLatestSettings(.autoSummaries(false))
+        #expect(!model.displayedSettings.autoSummaries)
         await link.reply(1, hub: "")
         await waitUntil { await link.choices == [true, false] }
         await link.reply(2, hub: "")
@@ -389,16 +487,14 @@ import Testing
         let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage) }
         let model = BoardModel(testLink: link, address: "fixture", storage: storage)
-        var changed = BoardSettings()
-        changed.autoSummaries = true
-        model.saveLatestSettings(changed)
+        model.saveLatestSettings(.autoSummaries(true))
         await waitUntil { await link.choices == [true] }
         await link.refuse(1)
         await waitUntil { await link.started == 2 }
         await link.reply(2, hub: "Fixture")
         await waitUntil { model.settingsProblem != nil }
         #expect(model.settingsProblem == "Settings were refused")
-        #expect(!model.board.settings.autoSummaries)
+        #expect(!model.displayedSettings.autoSummaries)
     }
 
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
@@ -486,7 +582,15 @@ private actor OvertakenLink: BoardLink {
     }
 
     func refuse(_ number: Int) {
-        replies.removeValue(forKey: number)?.resume(throwing: BoardError(text: "Settings were refused", status: 400))
+        fail(number, BoardError(text: "Settings were refused", status: 400))
+    }
+
+    func fail(_ number: Int, _ error: BoardError) {
+        replies.removeValue(forKey: number)?.resume(throwing: error)
+    }
+
+    func reply(_ number: Int, data: Data) {
+        replies.removeValue(forKey: number)?.resume(returning: data)
     }
 
     func reply(_ number: Int, hub: String) {

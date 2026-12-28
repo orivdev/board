@@ -45,9 +45,11 @@ final class BoardModel {
     @ObservationIgnored private var connection = 0
     @ObservationIgnored private var refreshNumber = 0
     @ObservationIgnored private var settingsTask: Task<Void, Never>?
-    @ObservationIgnored private var nextSettings: BoardSettings?
+    private var nextSettings: [BoardSettings.Change] = []
+    private var settingsInFlight: BoardSettings.Change?
     private(set) var settingsProblem: String?
     var chiefSettingsDirty = false
+    private(set) var chiefSwitchUnclear = false
     var useAppLock: Bool {
         get { access(keyPath: \.useAppLock); return !isolated && (UserDefaults.standard.object(forKey: "lock") as? Bool ?? true) }
         set {
@@ -78,9 +80,11 @@ final class BoardModel {
         #endif
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-unpaired-sample") {
+            storageDirectory = .temporaryDirectory.appending(path: UUID().uuidString)
             fixtureAddress = ""; sampleMode = true; phase = .unpaired; return
         }
         if let state = Self.launchSampleState() {
+            storageDirectory = .temporaryDirectory.appending(path: UUID().uuidString)
             let sample = SampleBoard.snapshot(state)
             board = sample
             fixtureAddress = SampleBoard.address
@@ -101,7 +105,8 @@ final class BoardModel {
     init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil, sampleAddress: String? = nil) {
         board = picture
         self.problem = problem
-        self.fixtureAddress = sampleAddress
+        self.fixtureAddress = sampleAddress ?? ""
+        storageDirectory = .temporaryDirectory.appending(path: UUID().uuidString)
         self.sampleMode = sampleAddress != nil
         if let pendingAnswer { pendingAnswers[pendingAnswer.key] = pendingAnswer }
         phase = .ready
@@ -245,9 +250,11 @@ final class BoardModel {
         if isolated { fixtureAddress = "" }
         settingsTask?.cancel()
         settingsTask = nil
-        nextSettings = nil
+        nextSettings.removeAll()
+        settingsInFlight = nil
         settingsProblem = nil
         chiefSettingsDirty = false
+        chiefSwitchUnclear = false
         problem = nil
         notice = nil
         try? FileManager.default.removeItem(at: cache)
@@ -295,16 +302,24 @@ final class BoardModel {
         guard let link else { return }
         refreshNumber += 1
         let number = refreshNumber, connected = connection
+        let sending = Set(inflightSends.keys)
         do {
             let data = try await link.call("GET", "/v1/snapshot", body: nil)
             guard connected == connection, number == refreshNumber else { return }
-            board = try JSONDecoder().decode(Snapshot.self, from: data)
+            var latest = try JSONDecoder().decode(Snapshot.self, from: data)
+            let reported = Set(latest.needs.map(Self.answerKey))
+            let saved = (try? cacheSnapshot(data, needs: latest.needs)) != nil
+            latest.needs.removeAll { answeredRequests.contains(Self.answerKey($0)) }
+            board = latest
+            chiefSwitchUnclear = false
+            if saved {
+                let settled = uncertainAnswers.subtracting(reported.subtracting(answeredRequests)).subtracting(sending)
+                if !settled.isEmpty, (try? recordAnswers(removing: settled)) != nil { uncertainAnswers.subtract(settled) }
+            }
             reconcilePendingAnswers()
             if !chiefEnabled || board.chief?.omittedCount == 0 { chiefPending = nil }
             problem = board.problem.isEmpty ? nil : board.problem
             phase = .ready
-            try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: cache, options: .atomic)
         } catch is CancellationError {
         } catch let error as BoardError {
             guard connected == connection, number == refreshNumber else { return }
@@ -334,7 +349,14 @@ final class BoardModel {
         if sampleMode { return }
         #endif
         guard let link else { throw BoardError(text: "Not connected to the Board") }
-        _ = try await link.call(method, path, body: try JSONEncoder().encode(body))
+        let connected = connection
+        do {
+            _ = try await link.call(method, path, body: try JSONEncoder().encode(body))
+        } catch {
+            guard connected == connection else { throw CancellationError() }
+            throw error
+        }
+        guard connected == connection else { throw CancellationError() }
     }
 
     /// For buttons: shows what went wrong instead of throwing.
@@ -376,6 +398,7 @@ final class BoardModel {
     /// request id if it is retried, independently of an iCloud record's id.
     func chiefWrite<T: Decodable>(_ type: T.Type, _ path: String, method: String = "POST",
                                   body: some Encodable, refreshAfter: Bool = true) async throws -> T {
+        let connected = connection
         try ChiefKeyRoute.allowRelay(path)
         if path != "/v1/chief/settings", board.chief?.on == false { throw BoardError(text: BoardError.chiefOff) }
         guard let link else { throw BoardError(text: "Not connected to the Board") }
@@ -394,14 +417,36 @@ final class BoardModel {
             raw = try await link.call(method, path, body: JSONSerialization.data(withJSONObject: payload))
         } catch let error as BoardError {
             if error.outcome?.terminal == true { try? ledger.resolve(fingerprint, id: id) }
+            guard connected == connection else { throw CancellationError() }
             if refreshAfter && error.text == BoardError.changed { await refreshChief() }
             throw error
+        } catch {
+            guard connected == connection else { throw CancellationError() }
+            throw error
         }
+        guard connected == connection else { throw CancellationError() }
         let result = try JSONDecoder().decode(type, from: raw)
         let outcome = (result as? ChiefReply)?.outcome ?? (result as? ChiefEstimate)?.outcome
         if outcome?.terminal == true { try? ledger.resolve(fingerprint, id: id) }
         if refreshAfter { await refreshChief() }
+        guard connected == connection else { throw CancellationError() }
         return result
+    }
+
+    func setChiefEnabled(_ on: Bool) async throws {
+        let connected = connection
+        do {
+            let reply = try await chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": on], refreshAfter: false)
+            guard reply.ok == true else {
+                throw BoardError(text: reply.reason.isEmpty ? "The Board could not confirm the change" : reply.reason, outcome: reply.outcome)
+            }
+        } catch {
+            guard connected == connection else { throw CancellationError() }
+            let refusal = error as? BoardError
+            if refusal?.outcome == .refused || refusal?.refused == true { throw error }
+            chiefSwitchUnclear = true
+        }
+        await refreshChief()
     }
 
     @discardableResult
@@ -473,7 +518,14 @@ final class BoardModel {
         return ChiefLearningOffer(choice: choice, names: names, estimate: estimate)
     }
 
+    func canStartChiefLearning(_ offer: ChiefLearningOffer) -> Bool {
+        chiefEnabled && !offer.id.isEmpty && offer.estimate.messages > 0 &&
+        offer.estimate.parts > 0 && offer.estimate.capDollars > 0 && offer.choice.cap > 0 &&
+        !["queued", "running"].contains(board.chief?.learning?.status ?? "")
+    }
+
     func startChiefLearning(_ offer: ChiefLearningOffer) async throws {
+        guard canStartChiefLearning(offer) else { throw BoardError(text: "A current history estimate is required") }
         let reply = try await chiefWrite(ChiefReply.self, "/v1/chief/history/learn", body: ["estimateId": offer.estimate.estimateId])
         guard reply.ok == true else { throw BoardError(text: "The Board could not confirm the history review") }
     }
@@ -566,20 +618,52 @@ final class BoardModel {
         uncertainAnswers = marks?[address] ?? []
     }
 
-    private func recordAnswer(_ key: String, pending: Bool) throws {
+    private func recordAnswers(adding key: String? = nil, removing: Set<String> = []) throws {
         #if DEBUG
         if sampleMode { return }
         #endif
         var marks: [String: Set<String>] = [:]
         do { marks = try JSONDecoder().decode([String: Set<String>].self, from: Data(contentsOf: answerFile)) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile {}
-        if pending { marks[address, default: []].insert(key) }
-        else {
-            marks[address]?.remove(key)
-            if marks[address]?.isEmpty == true { marks.removeValue(forKey: address) }
-        }
+        if let key { marks[address, default: []].insert(key) }
+        marks[address]?.subtract(removing)
+        if marks[address]?.isEmpty == true { marks.removeValue(forKey: address) }
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try JSONEncoder().encode(marks).write(to: answerFile, options: .atomic)
+    }
+
+    private func cacheSnapshot(_ data: Data, needs: [Need]) throws {
+        var stored = data
+        if needs.contains(where: { answeredRequests.contains(Self.answerKey($0)) }) {
+            guard var snapshot = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawNeeds = snapshot["needs"] as? [[String: Any]], rawNeeds.count == needs.count else {
+                throw BoardError(text: "The saved questions could not be read")
+            }
+            snapshot["needs"] = zip(needs, rawNeeds).compactMap { need, raw in
+                answeredRequests.contains(Self.answerKey(need)) ? nil : raw
+            }
+            stored = try JSONSerialization.data(withJSONObject: snapshot)
+        }
+        try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        try stored.write(to: cache, options: .atomic)
+    }
+
+    private func removeAnsweredFromCache() throws {
+        let data: Data
+        do { data = try Data(contentsOf: cache) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+        try cacheSnapshot(data, needs: JSONDecoder().decode(Snapshot.self, from: data).needs)
+    }
+
+    func answerAgain(_ need: Need) {
+        let key = Self.answerKey(need)
+        guard uncertainAnswers.contains(key) else { return }
+        do {
+            try recordAnswers(removing: [key])
+            uncertainAnswers.remove(key)
+        } catch {
+            answerNotice = "The saved mark could not be cleared. Open the chat to answer there."
+        }
     }
 
     private func currentQuestion(_ shown: Need) -> Bool {
@@ -674,7 +758,17 @@ final class BoardModel {
             answerNotice = "This question changed. Nothing was sent."
             return
         }
-        do { try recordAnswer(key, pending: true) } catch {
+        #if DEBUG
+        let canSend = link != nil || sampleMode
+        #else
+        let canSend = link != nil
+        #endif
+        guard canSend else {
+            pendingAnswers.removeValue(forKey: key)
+            answerProblems[key] = "Not connected to the Board"
+            return
+        }
+        do { try recordAnswers(adding: key) } catch {
             pendingAnswers.removeValue(forKey: key)
             answerProblems[key] = "The answer could not be recorded. Nothing was sent."
             return
@@ -682,19 +776,23 @@ final class BoardModel {
         do {
             try await answer(need, answers)
             guard connected == connection, !Task.isCancelled else { return }
-            try? recordAnswer(key, pending: false)
+            refreshNumber += 1
             pendingAnswers.removeValue(forKey: key)
             answerProblems.removeValue(forKey: key)
-            uncertainAnswers.remove(key)
             answeredRequests.insert(key)
             board.needs.removeAll { Self.answerKey($0) == key }
+            do {
+                try removeAnsweredFromCache()
+                try recordAnswers(removing: [key])
+            } catch { uncertainAnswers.insert(key) }
             await refresh()
         } catch {
             guard connected == connection else { return }
+            refreshNumber += 1
             pendingAnswers.removeValue(forKey: key)
             if let boardError = error as? BoardError,
                boardError.outcome == .refused || (boardError.outcome == nil && boardError.refused && boardError.status != 400) {
-                try? recordAnswer(key, pending: false)
+                try? recordAnswers(removing: [key])
                 answerProblems[key] = boardError.localizedDescription
             } else {
                 uncertainAnswers.insert(key)
@@ -757,31 +855,36 @@ final class BoardModel {
     func summarise(_ project: Project) async throws { try await send("POST", "/v1/summary", ["project": project.id]) }
     func readDesign(_ project: Project) async throws { try await send("POST", "/v1/design", ["project": project.id]) }
     func create(_ project: NewProject) async throws { try await send("POST", "/v1/projects", project) }
-    func save(_ settings: BoardSettings) async throws {
-        let connected = connection
-        try await send("PUT", "/v1/settings", settings)
-        guard connected == connection else { return }
-        refreshNumber += 1
-        board.settings.chatAgent = settings.chatAgent
-        board.settings.summaryAgent = settings.summaryAgent
-        board.settings.autoSummaries = settings.autoSummaries
+    var displayedSettings: BoardSettings {
+        var settings = board.settings
+        settingsInFlight?.apply(to: &settings)
+        for change in nextSettings { change.apply(to: &settings) }
+        return settings
     }
 
-    func saveLatestSettings(_ settings: BoardSettings) {
-        nextSettings = settings
+    func saveLatestSettings(_ change: BoardSettings.Change) {
+        nextSettings.removeAll { $0.field == change.field }
+        nextSettings.append(change)
+        settingsProblem = nil
         guard settingsTask == nil else { return }
         let connected = connection
         settingsTask = Task {
-            while connected == connection, let next = nextSettings {
-                nextSettings = nil
-                settingsProblem = nil
-                do { try await save(next) }
-                catch {
+            while connected == connection, !nextSettings.isEmpty {
+                let next = nextSettings.removeFirst()
+                settingsInFlight = next
+                var latest = board.settings
+                next.apply(to: &latest)
+                do {
+                    try await send("PUT", "/v1/settings", latest)
                     guard connected == connection else { return }
-                    if nextSettings != nil { continue }
+                    refreshNumber += 1
+                    next.apply(to: &board.settings)
+                    settingsInFlight = nil
+                } catch {
+                    guard connected == connection else { return }
+                    settingsInFlight = nil
+                    settingsProblem = error.localizedDescription
                     await refresh()
-                    guard connected == connection else { return }
-                    if nextSettings == nil { settingsProblem = error.localizedDescription }
                 }
             }
             if connected == connection { settingsTask = nil }

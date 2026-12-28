@@ -76,7 +76,12 @@ struct DirectLink: BoardLink {
                 (data, response) = try await URLSession.shared.data(for: request)
             }
         } catch let error as URLError where error.code != .cancelled {
-            throw BoardError(text: "The Board isn't answering")
+            switch error.code {
+            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                throw BoardError(text: "Couldn't connect to the Board", outcome: .refused)
+            default:
+                throw BoardError(text: "The Board isn't answering")
+            }
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {

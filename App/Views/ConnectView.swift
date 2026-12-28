@@ -93,39 +93,32 @@ struct SettingsView: View {
     let sampleDevices: [String]?
     #endif
 
-    @State private var settings = BoardSettings()
-    @State private var loaded = false
     @State private var leaving = false
     @State private var devices: [String] = []
     @State private var code: String?
     @State private var removing: String?
 
     #if DEBUG
-    init(isSheet: Bool = false, sampleSettings: BoardSettings? = nil, sampleDevices: [String]? = nil) {
+    init(isSheet: Bool = false, sampleDevices: [String]? = nil) {
         self.isSheet = isSheet; self.sampleDevices = sampleDevices
-        if let sampleSettings { _settings = State(initialValue: sampleSettings); _loaded = State(initialValue: true) }
         if let sampleDevices { _devices = State(initialValue: sampleDevices) }
     }
     #endif
 
     var body: some View {
         Group { if isSheet { NavigationStack { page } } else { page } }
-            .onAppear { settings = model.board.settings; loaded = true }
             .task {
                 #if DEBUG
                 if let sampleDevices { devices = sampleDevices; return }
                 #endif
                 devices = (try? await model.devices()) ?? []
             }
-            .onChange(of: model.settingsProblem) { _, problem in
-                if problem != nil && !isSheet { settings = model.board.settings }
-            }
     }
 
     private var page: some View {
         Screen(title: "Settings") {
             ProblemBar()
-            if let problem = model.settingsProblem, !isSheet { AlertBanner(text: problem) }
+            if let problem = model.settingsProblem { AlertBanner(text: problem) }
             SplitColumns {
                 chatsSection
                 summariesSection
@@ -142,7 +135,7 @@ struct SettingsView: View {
             }
         }
         .toolbar {
-            if isSheet { ToolbarItem(placement: .confirmationAction) { Button("Done") { saveAndDismiss() } } }
+            if isSheet { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
         .confirmationDialog("Disconnect this device?", isPresented: $leaving) {
             Button("Disconnect", role: .destructive) { if isSheet { dismiss() }; model.disconnect() }
@@ -156,7 +149,7 @@ struct SettingsView: View {
         OpenSection("Chats") {
             OpenList(rowPadding: 10) {
                 LabeledRow("New chats use") {
-                    Picker("New chats use", selection: setting(\.chatAgent)) {
+                    Picker("New chats use", selection: setting(\.chatAgent, BoardSettings.Change.chatAgent)) {
                         ForEach(model.board.agents) { choice in
                             #if os(iOS)
                             ForEach(choice.models) { Text("\(shortAgentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
@@ -175,11 +168,11 @@ struct SettingsView: View {
         return OpenSection("Summaries") {
             OpenList(rowPadding: 10) {
                 LabeledRow("Written by") {
-                    Picker("Written by", selection: setting(\.summaryAgent)) {
+                    Picker("Written by", selection: setting(\.summaryAgent, BoardSettings.Change.summaryAgent)) {
                         ForEach(["claude", "codex", "antigravity"], id: \.self) { Text(agentName($0)).tag($0) }
                     }.labelsHidden().tint(Look.ink).fixedSize()
                 }
-                SwitchRow(title: "Keep summaries up to date", note: "Updates active projects every 30 min", isOn: setting(\.autoSummaries))
+                SwitchRow(title: "Keep summaries up to date", note: "Updates active projects every 30 min", isOn: setting(\.autoSummaries, BoardSettings.Change.autoSummaries))
                 if let today = boardSettings.summaryDollarsToday, let month = boardSettings.summaryDollarsThisMonth {
                     #if os(iOS)
                     LabeledRow("Summary cost", value: "\(chiefCost(today)) today, \(chiefCost(month)) month")
@@ -267,16 +260,8 @@ struct SettingsView: View {
         }
     }
 
-    private func setting<Value>(_ key: WritableKeyPath<BoardSettings, Value>) -> Binding<Value> {
-        Binding { settings[keyPath: key] } set: { value in
-            guard loaded else { return }
-            settings[keyPath: key] = value
-            if !isSheet { model.saveLatestSettings(settings) }
-        }
-    }
-
-    private func saveAndDismiss() {
-        Task { if await model.attempt({ try await model.save(settings) }) { dismiss() } }
+    private func setting<Value>(_ key: KeyPath<BoardSettings, Value>, _ change: @escaping (Value) -> BoardSettings.Change) -> Binding<Value> {
+        Binding { model.displayedSettings[keyPath: key] } set: { model.saveLatestSettings(change($0)) }
     }
 }
 

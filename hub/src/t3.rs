@@ -29,11 +29,8 @@ impl std::fmt::Display for Error {
 
 impl Error {
     pub fn refused_delivery(&self) -> bool {
-        match self {
-            Self::NotConnected | Self::Refused(_) => true,
-            Self::Other(text) => text.strip_prefix("HTTP ").and_then(|s| s.split_once(' '))
-                .and_then(|(n, _)| n.parse::<u16>().ok()).is_some_and(|n| (400..500).contains(&n) && n != 408),
-        }
+        matches!(self, Self::NotConnected | Self::Refused(_))
+            || matches!(self, Self::Other(text) if text == "HTTP 404 from T3 Code")
     }
 }
 
@@ -70,8 +67,10 @@ impl T3 {
         if self.access.token.is_empty() {
             return Err(Error::NotConnected);
         }
-        if self.session.lock().unwrap().is_none() {
-            self.open()?;
+        let needs_session = self.session.lock().unwrap().is_none();
+        if needs_session && let Err(error) = self.open() {
+            if retry || matches!(error, Error::NotConnected | Error::Refused(_)) { return Err(error); }
+            return Err(Error::Refused("Could not open a session with T3 Code".into()));
         }
         let params = json!({ "name": tool, "arguments": arguments });
         let reply = match self.post("tools/call", &params, Some(2), retry) {
@@ -105,7 +104,11 @@ impl T3 {
             *session = Some(String::new());
         }
         drop(session);
-        self.post("notifications/initialized", &json!({}), None, true).map(|_| ())
+        if let Err(error) = self.post("notifications/initialized", &json!({}), None, true) {
+            *self.session.lock().unwrap() = None;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn post(&self, method: &str, params: &Value, id: Option<u32>, redirects: bool) -> Result<Value, Error> {
@@ -126,7 +129,16 @@ impl T3 {
         if !redirects { request = request.config().max_redirects(0).build(); }
         let mut reply = request
             .send(body.to_string())
-            .map_err(|e| Error::Other(format!("T3 Code did not answer ({e})")))?;
+            .map_err(|e| match &e {
+                ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+                    Error::Refused("Could not connect to T3 Code".into())
+                }
+                ureq::Error::Io(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable) => {
+                    Error::Refused("Could not connect to T3 Code".into())
+                }
+                _ => Error::Other(format!("T3 Code did not answer ({e})")),
+            })?;
         if let Some(value) = reply.headers().get("Mcp-Session-Id").and_then(|v| v.to_str().ok()) {
             *self.session.lock().unwrap() = Some(value.to_owned());
         }
@@ -182,7 +194,7 @@ mod tests {
 
     #[test]
     fn network_and_server_failures_are_not_definite_refusals() {
-        for text in ["T3 Code did not answer", "HTTP 408 from T3 Code", "HTTP 503 from T3 Code", "answer: unexpected reply"] {
+        for text in ["T3 Code did not answer", "HTTP 400 from T3 Code", "HTTP 408 from T3 Code", "HTTP 503 from T3 Code", "answer: unexpected reply"] {
             assert!(!Error::Other(text.into()).refused_delivery());
         }
         assert!(Error::Other("HTTP 404 from T3 Code".into()).refused_delivery());
