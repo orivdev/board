@@ -16,20 +16,20 @@ struct LibraryView: View {
                         ForEach(library.decisions) { decision in
                             HStack(alignment: .top, spacing: 12) {
                                 #if os(macOS)
-                                Toggle(isOn: chosen(decision)) { words(decision) }.toggleStyle(.checkbox)
+                                Toggle(isOn: chosen(decision)) { words(decision) }.toggleStyle(.checkbox).tint(Look.brandFill)
                                 Spacer(minLength: 8)
-                                Button("Edit") { editing = decision }.buttonStyle(.borderless).foregroundStyle(Look.ink2)
+                                Button("Edit") { editing = decision }.buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink2)
                                 #else
                                 Button { editing = decision } label: { words(decision).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }
                                     .buttonStyle(.plain).accessibilityHint("Edit")
-                                Toggle(decision.title, isOn: chosen(decision)).labelsHidden()
+                                Toggle(decision.title, isOn: chosen(decision)).labelsHidden().tint(Look.brandFill)
                                 #endif
                             }
                         }
                     }
                 } trailing: {
                     Button("Add", systemImage: "plus") { editing = Decision(id: UUID().uuidString, title: "", text: "", on: true) }
-                        .buttonStyle(.glass).controlSize(.small)
+                        .glassButton().controlSize(.small)
                 }
             } right: {
                 OpenSection("Design systems") {
@@ -61,7 +61,7 @@ struct LibraryView: View {
                                     HStack {
                                         Text(item.name).font(Look.name).foregroundStyle(Look.ink)
                                         Spacer()
-                                        Button("Edit") { stack = item }.buttonStyle(.borderless).foregroundStyle(Look.ink2)
+                                        Button("Edit") { stack = item }.buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink2)
                                     }
                                     Rectangle().fill(Look.line).frame(height: 0.5)
                                     FactsPanel(facts: item.parts)
@@ -71,7 +71,7 @@ struct LibraryView: View {
                     }
                 } trailing: {
                     Button("Add", systemImage: "plus") { stack = Stack(id: UUID().uuidString, name: "", parts: [Fact(name: "Language", value: "")]) }
-                        .buttonStyle(.glass).controlSize(.small)
+                        .glassButton().controlSize(.small)
                 }
             }
         }
@@ -197,6 +197,9 @@ struct NewProjectView: View {
     @State var new = NewProject()
     @State private var filled = false
     @State private var working = false
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
 
     private var ready: Bool { !new.name.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -207,19 +210,39 @@ struct NewProjectView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Name").font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
-                        TextField("Name", text: $new.name, prompt: Text("Budget tracker"))
-                            .textFieldStyle(.plain).font(.body)
-                            .padding(.horizontal, 12).padding(.vertical, 9)
-                            .background(Look.inset, in: .rect(cornerRadius: 10))
-                            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
+                        Group {
+                            #if DEBUG && os(macOS)
+                            if offscreen {
+                                OffscreenControl.field(new.name, placeholder: "Budget tracker")
+                            } else {
+                                TextField("Name", text: $new.name, prompt: Text("Budget tracker")).textFieldStyle(.plain).font(.body)
+                            }
+                            #else
+                            TextField("Name", text: $new.name, prompt: Text("Budget tracker")).textFieldStyle(.plain).font(.body)
+                            #endif
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .background(Look.inset, in: .rect(cornerRadius: 10))
+                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         Text("What is it for?").font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
-                        TextField("What is it for?", text: $new.goal, prompt: Text("One or two sentences"), axis: .vertical)
-                            .textFieldStyle(.plain).font(.body).lineLimit(3...6)
-                            .padding(.horizontal, 12).padding(.vertical, 9)
-                            .background(Look.inset, in: .rect(cornerRadius: 10))
-                            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
+                        Group {
+                            #if DEBUG && os(macOS)
+                            if offscreen {
+                                OffscreenControl.field(new.goal, placeholder: "One or two sentences", lines: 3)
+                            } else {
+                                TextField("What is it for?", text: $new.goal, prompt: Text("One or two sentences"), axis: .vertical)
+                                    .textFieldStyle(.plain).font(.body).lineLimit(3...6)
+                            }
+                            #else
+                            TextField("What is it for?", text: $new.goal, prompt: Text("One or two sentences"), axis: .vertical)
+                                .textFieldStyle(.plain).font(.body).lineLimit(3...6)
+                            #endif
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .background(Look.inset, in: .rect(cornerRadius: 10))
+                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
                     }
                 }
                 .focusCard(padding: 20)
@@ -257,7 +280,15 @@ struct NewProjectView: View {
                                     Text("Opens a first session from your goal").font(.caption).foregroundStyle(Look.ink3)
                                 }
                                 Spacer()
-                                Toggle("Start building straight away", isOn: $new.start).labelsHidden().disabled(new.goal.isEmpty)
+                                #if DEBUG && os(macOS)
+                                if offscreen {
+                                    OffscreenControl.toggleSwitch(new.start)
+                                } else {
+                                    Toggle("Start building straight away", isOn: $new.start).labelsHidden().toggleStyle(.switch).tint(Look.brandFill).disabled(new.goal.isEmpty)
+                                }
+                                #else
+                                Toggle("Start building straight away", isOn: $new.start).labelsHidden().toggleStyle(.switch).tint(Look.brandFill).disabled(new.goal.isEmpty)
+                                #endif
                             }
                         }
                         Text("Saved to docs/project-setup.md so every agent follows your choices from the start.")
@@ -271,9 +302,9 @@ struct NewProjectView: View {
                                     if on { new.decisions.append(decision) } else { new.decisions.removeAll { $0.id == decision.id } }
                                 }
                                 #if os(macOS)
-                                Toggle(decision.title, isOn: binding).toggleStyle(.checkbox).font(.subheadline).foregroundStyle(Look.ink)
+                                Toggle(decision.title, isOn: binding).toggleStyle(.checkbox).tint(Look.brandFill).font(.subheadline).foregroundStyle(Look.ink)
                                 #else
-                                Toggle(decision.title, isOn: binding).font(.subheadline).foregroundStyle(Look.ink)
+                                Toggle(decision.title, isOn: binding).tint(Look.brandFill).font(.subheadline).foregroundStyle(Look.ink)
                                 #endif
                             }
                         }
@@ -284,7 +315,7 @@ struct NewProjectView: View {
             } trailing: {
                 #if os(macOS)
                 HStack(spacing: 8) {
-                    Button("Cancel") { dismiss() }.buttonStyle(.glass)
+                    Button("Cancel") { dismiss() }.glassButton()
                     Button("Create") { create() }.mainButton().disabled(!ready || working)
                 }
                 #endif

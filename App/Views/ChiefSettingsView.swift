@@ -3,6 +3,9 @@ import SwiftUI
 
 struct ChiefSettingsView: View {
     @Environment(BoardModel.self) private var model
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
     @State var sample: ChiefConfiguration?
     @State private var draft = ChiefConfiguration()
     @State private var savedDraft = ChiefConfiguration()
@@ -48,7 +51,7 @@ struct ChiefSettingsView: View {
                 }
             } trailing: {
                 #if os(macOS)
-                Button("Save", action: save).buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.small)
+                Button("Save", action: save).accentButton().controlSize(.small)
                     .disabled(sending || !loaded)
                 #endif
             }
@@ -75,13 +78,24 @@ struct ChiefSettingsView: View {
     private func statusSection(_ chief: ChiefSnapshot) -> some View {
         OpenSection("Status") {
             OpenList(rowPadding: 9) {
-                Toggle(isOn: Binding { draft.on } set: { on in toggleOn(on) }) {
+                HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Watch my projects").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
                         Text("Daily brief and suggested next steps").font(.caption).foregroundStyle(Look.ink3)
                     }
+                    Spacer()
+                    #if DEBUG && os(macOS)
+                    if offscreen {
+                        OffscreenControl.toggleSwitch(draft.on)
+                    } else {
+                        Toggle("Watch my projects", isOn: Binding { draft.on } set: { on in toggleOn(on) })
+                            .labelsHidden().toggleStyle(.switch).tint(Look.brandFill).disabled(!loaded || sending)
+                    }
+                    #else
+                    Toggle("Watch my projects", isOn: Binding { draft.on } set: { on in toggleOn(on) })
+                        .labelsHidden().toggleStyle(.switch).tint(Look.brandFill).disabled(!loaded || sending)
+                    #endif
                 }
-                .disabled(!loaded || sending)
                 labeled("Who pays", chief.payer)
                 labeled("Today", "\(chief.runsToday) of \(chief.dailyRuns) checks, \(chiefCost(chief.dollarsToday))")
                 labeled("This month", chief.runsThisMonth.map { "\($0) checks, \(chiefCost(chief.dollarsThisMonth))" } ?? chiefCost(chief.dollarsThisMonth))
@@ -102,15 +116,24 @@ struct ChiefSettingsView: View {
                         Text("Check-in times").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
                         Spacer()
                         Button("Add time", systemImage: "plus") { draft.thinkAt.append("15:00") }
-                            .buttonStyle(.borderless).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
+                            .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
                     }
                     ForEach(draft.thinkAt.indices, id: \.self) { index in
                         HStack {
+                            #if DEBUG && os(macOS)
+                            if offscreen {
+                                OffscreenControl.chip(draft.thinkAt[index])
+                            } else {
+                                DatePicker("Check-in \(index + 1)", selection: Binding { timeDate(draft.thinkAt[index]) } set: { draft.thinkAt[index] = timeText($0) }, displayedComponents: .hourAndMinute)
+                                    .labelsHidden()
+                            }
+                            #else
                             DatePicker("Check-in \(index + 1)", selection: Binding { timeDate(draft.thinkAt[index]) } set: { draft.thinkAt[index] = timeText($0) }, displayedComponents: .hourAndMinute)
                                 .labelsHidden()
+                            #endif
                             Spacer()
                             Button("Remove", role: .destructive) { draft.thinkAt.remove(at: index) }
-                                .buttonStyle(.borderless).font(.footnote).foregroundStyle(Look.bad)
+                                .buttonStyle(.plain).font(.footnote.weight(.medium)).foregroundStyle(Look.bad)
                         }
                     }
                 }
@@ -126,10 +149,21 @@ struct ChiefSettingsView: View {
                     HStack {
                         Text("Checks per day").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
                         Spacer()
+                        #if DEBUG && os(macOS)
+                        if offscreen {
+                            OffscreenControl.chip("\(draft.dailyRuns)")
+                        } else {
+                            Stepper(value: $draft.dailyRuns, in: 1...50) {
+                                Text("\(draft.dailyRuns)").monospacedDigit().foregroundStyle(Look.ink2)
+                            }
+                            .fixedSize()
+                        }
+                        #else
                         Stepper(value: $draft.dailyRuns, in: 1...50) {
                             Text("\(draft.dailyRuns)").monospacedDigit().foregroundStyle(Look.ink2)
                         }
                         .fixedSize()
+                        #endif
                     }
                     moneyRow("Daily limit", value: $draft.dailyDollars)
                     moneyRow("Limit per check", value: $draft.runDollars)
@@ -156,7 +190,7 @@ struct ChiefSettingsView: View {
                 site.project = model.board.projects.first?.id ?? ""
                 editingSite = SiteEdit(site: site)
             }
-            .buttonStyle(.borderless).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
+            .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
             .disabled(!loaded || sending || model.board.projects.isEmpty)
         }
     }
@@ -195,7 +229,15 @@ struct ChiefSettingsView: View {
         HStack {
             Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
             Spacer()
+            #if DEBUG && os(macOS)
+            if offscreen {
+                OffscreenControl.chip(Look.clock(binding.wrappedValue))
+            } else {
+                DatePicker(title, selection: binding, displayedComponents: .hourAndMinute).labelsHidden()
+            }
+            #else
             DatePicker(title, selection: binding, displayedComponents: .hourAndMinute).labelsHidden()
+            #endif
         }
     }
 
@@ -203,9 +245,19 @@ struct ChiefSettingsView: View {
         HStack {
             Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
             Spacer()
+            #if DEBUG && os(macOS)
+            if offscreen {
+                OffscreenControl.chip(chiefCost(value.wrappedValue))
+            } else {
+                TextField(title, value: value, format: .currency(code: "USD"))
+                    .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                    .frame(width: 96).monospacedDigit()
+            }
+            #else
             TextField(title, value: value, format: .currency(code: "USD"))
                 .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
                 .frame(width: 96).monospacedDigit()
+            #endif
         }
     }
 
@@ -346,6 +398,9 @@ struct ChiefKeySettings: View {
     @State private var waiting = false
     @State private var changed = ""
     @State private var confirmRemove = false
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
 
     var body: some View {
         OpenSection("Claude API key") {
@@ -359,17 +414,30 @@ struct ChiefKeySettings: View {
 
                 if model.canChangeClaudeKey {
                     HStack(spacing: 8) {
+                        #if DEBUG && os(macOS)
+                        if offscreen {
+                            OffscreenControl.field("", placeholder: "Paste your key")
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(Look.surface, in: .rect(cornerRadius: 8))
+                                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Look.lineStrong) }
+                        } else {
+                            SecureField("Paste your key", text: $key)
+                                .labelsHidden().textFieldStyle(.roundedBorder)
+                                .accessibilityLabel("Claude API key").disabled(waiting)
+                        }
+                        #else
                         SecureField("Paste your key", text: $key)
                             .labelsHidden().textFieldStyle(.roundedBorder)
                             .accessibilityLabel("Claude API key").disabled(waiting)
+                        #endif
                         Button("Save key") { change(removing: false) }
-                            .buttonStyle(.glass).disabled(waiting || key.isEmpty)
+                            .glassButton().disabled(waiting || key.isEmpty)
                     }
                     .onDisappear { key = "" }
 
                     if chief.whoPays == "key" {
                         Button("Remove key", role: .destructive) { confirmRemove = true }
-                            .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.bad).disabled(waiting)
+                            .buttonStyle(.plain).font(.subheadline).foregroundStyle(Look.bad).disabled(waiting)
                     }
                     if !changed.isEmpty { Text(changed).font(.footnote).foregroundStyle(Look.ok) }
                 } else {
@@ -478,7 +546,7 @@ struct ChiefHistoryView: View {
                 }
             } trailing: {
                 Button(history == nil ? "Scan local history" : "Scan again", action: scan)
-                    .buttonStyle(.glass).controlSize(.small).disabled(busy || !model.chiefEnabled)
+                    .glassButton().controlSize(.small).disabled(busy || !model.chiefEnabled)
             }
 
             if let history, !history.folders.filter({ $0.messages > 0 && !$0.id.isEmpty }).isEmpty {
@@ -488,7 +556,7 @@ struct ChiefHistoryView: View {
                         capField
                         Spacer()
                         Button("Estimate cost", action: price)
-                            .buttonStyle(.glass).controlSize(.small)
+                            .glassButton().controlSize(.small)
                             .disabled(selected.isEmpty || busy || !model.chiefEnabled || cap <= 0)
                     }
 
@@ -571,11 +639,11 @@ struct ChiefHistoryView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: folder.name).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
                 Text(verbatim: folder.folder).font(.caption.monospaced()).foregroundStyle(Look.ink3)
-                Text("\(folder.provider), \(folder.messages) messages, \(folder.first) to \(folder.last)")
+                Text("\(folder.provider), \(folder.messages) messages, \(plainDate(folder.first)) to \(plainDate(folder.last))")
                     .font(.footnote).foregroundStyle(Look.ink2).monospacedDigit()
             }
         }
-        .toggleStyle(.checkbox).disabled(busy || !model.chiefEnabled)
+        .toggleStyle(.checkbox).tint(Look.brandFill).disabled(busy || !model.chiefEnabled)
         .accessibilityLabel("Choose \(folder.name) from \(folder.provider)")
     }
 

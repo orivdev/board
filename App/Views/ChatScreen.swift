@@ -6,7 +6,7 @@ struct ChatScreen: View {
     var target: ChatTarget
     var title: String
     #if DEBUG
-    var sample: ChatView?
+    let sample: ChatView?
     #endif
 
     @State private var chat = ChatView()
@@ -18,13 +18,36 @@ struct ChatScreen: View {
     @State private var fresh = false
     @FocusState private var writing: Bool
     @State private var availableWidth: CGFloat = 0
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    @Environment(\.offscreenBoardWidth) private var offscreenWidth
+    #endif
+
+    #if DEBUG
+    init(target: ChatTarget, title: String, sample: ChatView? = nil) {
+        self.target = target
+        self.title = title
+        self.sample = sample
+        if let sample {
+            _chat = State(initialValue: sample)
+            _loaded = State(initialValue: true)
+        }
+    }
+    #endif
 
     private var isBoardChat: Bool { if case .board = target { true } else { false } }
     private var shownAgent: Agent { agent ?? Agent(instanceId: chat.agent, model: chat.model) }
     private var promptText: String { target == .board("main") ? "Message all projects…" : "Message \(title)…" }
 
     #if os(macOS)
-    private var horizontalPadding: CGFloat { availableWidth > 0 && availableWidth < 760 ? 24 : 40 }
+    private var effectiveWidth: CGFloat {
+        #if DEBUG
+        offscreenWidth ?? availableWidth
+        #else
+        availableWidth
+        #endif
+    }
+    private var horizontalPadding: CGFloat { effectiveWidth > 0 && effectiveWidth < 460 ? 18 : effectiveWidth > 0 && effectiveWidth < 760 ? 24 : 40 }
     private var contentMaxWidth: CGFloat { 880 }
     #else
     private var horizontalPadding: CGFloat { 18 }
@@ -36,39 +59,27 @@ struct ChatScreen: View {
             #if os(macOS)
             macHeader
             #endif
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
-                    if loaded, chat.messages.isEmpty, pending == nil { empty }
-                    ForEach(chat.messages) { message in
-                        Bubble(mine: message.mine, text: message.text, speaker: message.mine ? nil : agentName(shownAgent.instanceId))
-                    }
-                    if let pending { Bubble(mine: true, text: pending.text, speaker: nil).opacity(0.6) }
-                    if chat.working || pending != nil {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("\(agentName(shownAgent.instanceId)) is writing…").font(.subheadline).foregroundStyle(Look.ink3)
-                        }
-                    } else if !chat.problem.isEmpty {
-                        Text(chat.problem).font(.subheadline).foregroundStyle(Look.bad)
-                    }
-                }
-                .frame(maxWidth: contentMaxWidth, alignment: .leading)
-                .padding(.horizontal, horizontalPadding)
-                #if os(macOS)
-                .padding(.top, 10).padding(.bottom, 24)
-                #else
-                .padding(.top, 12).padding(.bottom, 24)
-                #endif
-                .frame(maxWidth: .infinity)
+            #if DEBUG && os(macOS)
+            if offscreen {
+                messageStack
+                    .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                    .padding(.horizontal, horizontalPadding).padding(.top, 10).padding(.bottom, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                composer
+            } else {
+                liveScroll
             }
-            .defaultScrollAnchor(.bottom)
-            .defaultScrollAnchor(.top, for: .alignment)
-            .scrollDismissesKeyboard(.interactively)
-            .scrollEdgeEffectStyle(.soft, for: .all)
+            #else
+            liveScroll
+            #endif
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         .background(Look.canvas.ignoresSafeArea())
+        #if DEBUG && os(macOS)
+        .safeAreaBar(edge: .bottom) { if !offscreen { composer } }
+        #else
         .safeAreaBar(edge: .bottom) { composer }
+        #endif
         .navigationTitle(title).toolbarTitleDisplayModeInline()
         #if os(iOS)
         .navigationSubtitle(isBoardChat ? "\(agentName(shownAgent.instanceId)) answers" : "")
@@ -86,6 +97,54 @@ struct ChatScreen: View {
         }
     }
 
+    private var liveScroll: some View {
+        ScrollView {
+            messageStack
+                .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                .padding(.horizontal, horizontalPadding)
+                #if os(macOS)
+                .padding(.top, 10).padding(.bottom, 24)
+                #else
+                .padding(.top, 12).padding(.bottom, 24)
+                #endif
+                .frame(maxWidth: .infinity)
+        }
+        .defaultScrollAnchor(.bottom)
+        .defaultScrollAnchor(.top, for: .alignment)
+        .scrollDismissesKeyboard(.interactively)
+        .scrollEdgeEffectStyle(.soft, for: .all)
+    }
+
+    private var messageStack: some View {
+        LazyVStack(alignment: .leading, spacing: 20) {
+            if loaded, chat.messages.isEmpty, pending == nil { empty }
+            ForEach(chat.messages) { message in
+                Bubble(mine: message.mine, text: message.text, speaker: message.mine ? nil : agentName(shownAgent.instanceId))
+            }
+            if let pending { Bubble(mine: true, text: pending.text, speaker: nil).opacity(0.6) }
+            if chat.working || pending != nil {
+                HStack(spacing: 8) {
+                    #if DEBUG && os(macOS)
+                    if offscreen {
+                        HStack(spacing: 3) {
+                            Circle().fill(Look.brandFill).frame(width: 5, height: 5)
+                            Circle().fill(Look.brandFill.opacity(0.6)).frame(width: 5, height: 5)
+                            Circle().fill(Look.brandFill.opacity(0.3)).frame(width: 5, height: 5)
+                        }
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                    #else
+                    ProgressView().controlSize(.small)
+                    #endif
+                    Text("\(agentName(shownAgent.instanceId)) is writing…").font(.subheadline).foregroundStyle(Look.ink3)
+                }
+            } else if !chat.problem.isEmpty {
+                Text(chat.problem).font(.subheadline).foregroundStyle(Look.bad)
+            }
+        }
+    }
+
     #if os(macOS)
     private var macHeader: some View {
         HStack(alignment: .top, spacing: 16) {
@@ -93,8 +152,8 @@ struct ChatScreen: View {
             Spacer(minLength: 8)
             if isBoardChat {
                 HStack(spacing: 8) {
-                    agentMenu.buttonStyle(.glass)
-                    Button("Start over") { fresh = true; chat.messages = []; writing = true }.buttonStyle(.glass)
+                    agentMenu.glassButton()
+                    Button("Start over") { fresh = true; chat.messages = []; writing = true }.glassButton()
                 }
             }
         }
@@ -152,8 +211,23 @@ struct ChatScreen: View {
             }
             if fresh { Text("Your next message starts this chat over. The old one goes to T3 Code's archive.").font(.subheadline).foregroundStyle(Look.ink3) }
             HStack(alignment: .bottom, spacing: 10) {
+                #if DEBUG && os(macOS)
+                if offscreen {
+                    OffscreenControl.field(draft, placeholder: promptText).padding(.vertical, 6)
+                } else {
+                    TextField("Message", text: $draft, prompt: Text(promptText), axis: .vertical)
+                        .textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(.body)
+                        .onKeyPress(.return, phases: .down) { press in
+                            if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
+                            send()
+                            return .handled
+                        }
+                        .padding(.vertical, 6)
+                }
+                #else
                 TextField("Message", text: $draft, prompt: Text(promptText), axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(.body)
+                    .accessibilityLabel("Message")
                     #if os(macOS)
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
@@ -162,12 +236,13 @@ struct ChatScreen: View {
                     }
                     #endif
                     .padding(.vertical, 6)
+                #endif
                 Button("Send", systemImage: "arrow.up.circle.fill", action: send)
                     .labelStyle(.iconOnly).font(.title2).buttonStyle(.plain)
                     .foregroundStyle(canSend ? Look.brandFill : Look.ink3.opacity(0.45)).disabled(!canSend)
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
-            .glassEffect(.regular.interactive(), in: .capsule)
+            .modifier(ComposerChrome())
         }
         .frame(maxWidth: contentMaxWidth)
         .padding(.horizontal, horizontalPadding).padding(.vertical, 10)
@@ -216,6 +291,27 @@ struct ChatScreen: View {
         } catch {
             problem = error.localizedDescription
         }
+    }
+}
+
+private struct ComposerChrome: ViewModifier {
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    @Environment(\.colorScheme) private var scheme
+    #endif
+
+    func body(content: Content) -> some View {
+        #if DEBUG && os(macOS)
+        if offscreen {
+            content
+                .background(Look.surface, in: .capsule)
+                .overlay { Capsule().strokeBorder(scheme == .dark ? Look.surfaceBorderDark : Look.lineStrong, lineWidth: 1) }
+        } else {
+            content.glassEffect(.regular.interactive(), in: .capsule)
+        }
+        #else
+        content.glassEffect(.regular.interactive(), in: .capsule)
+        #endif
     }
 }
 

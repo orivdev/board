@@ -23,6 +23,12 @@ struct ProjectsView: View {
     @Environment(BoardModel.self) private var model
     @State private var starting = false
     @State private var width: CGFloat = 0
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardWidth) private var offscreenWidth
+    private var effectiveWidth: CGFloat { offscreenWidth ?? width }
+    #else
+    private var effectiveWidth: CGFloat { width }
+    #endif
 
     var body: some View {
         let needingIds = Set(model.board.needs.compactMap { $0.project.isEmpty ? nil : $0.project })
@@ -164,8 +170,8 @@ struct ProjectsView: View {
             #if os(iOS)
             return 1
             #else
-            if width >= 1120 { return 3 }
-            if width >= 660 { return 2 }
+            if effectiveWidth >= 1120 { return 3 }
+            if effectiveWidth >= 660 { return 2 }
             return 1
             #endif
         }()
@@ -186,7 +192,9 @@ struct ProjectsView: View {
                         if !project.line.isEmpty {
                             Text(project.line).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(2).multilineTextAlignment(.leading)
                         }
-                        LiveStep(text: project.doing, color: Look.hue(project.name), lines: 1)
+                        if !project.doing.isEmpty, project.doing != project.line {
+                            LiveStep(text: project.doing, color: Look.hue(project.name), lines: 1)
+                        }
                         if let layer = model.board.layer {
                             ForEach(Array(layer.jobs.filter { belongs($0.project, to: project) }.enumerated()), id: \.offset) { JobLine(job: $0.element) }
                         }
@@ -210,8 +218,8 @@ struct ProjectsView: View {
             #if os(iOS)
             return 1
             #else
-            if width >= 720 { return 3 }
-            if width >= 480 { return 2 }
+            if effectiveWidth >= 720 { return 3 }
+            if effectiveWidth >= 480 { return 2 }
             return 1
             #endif
         }()
@@ -244,6 +252,19 @@ struct ProjectView: View {
     enum Part: String, CaseIterable { case overview = "Overview", tasks = "Tasks", chat = "Chat", design = "Design" }
 
     @Environment(BoardModel.self) private var model
+    @Environment(\.openURL) private var openURL
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    @Environment(\.offscreenBoardWidth) private var offscreenWidth
+    #endif
+    @State private var width: CGFloat = 0
+    private var effectiveWidth: CGFloat {
+        #if DEBUG && os(macOS)
+        offscreenWidth ?? width
+        #else
+        width
+        #endif
+    }
     var id: String
     @State var part: Part = .overview
     @State private var adding = false
@@ -278,13 +299,24 @@ struct ProjectView: View {
         }
     }
 
-    private var parts: some View {
+    @ViewBuilder private var parts: some View {
+        #if DEBUG && os(macOS)
+        if offscreen {
+            OffscreenControl.segmented(Part.allCases.map(\.rawValue), selected: Part.allCases.firstIndex(of: part) ?? 0)
+        } else {
+            Picker("Part", selection: $part.animation(.snappy)) {
+                ForEach(Part.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 320)
+        }
+        #else
         Picker("Part", selection: $part.animation(.snappy)) {
             ForEach(Part.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
         .pickerStyle(.segmented).labelsHidden()
         #if os(macOS)
         .frame(maxWidth: 320)
+        #endif
         #endif
     }
 
@@ -322,21 +354,34 @@ struct ProjectView: View {
 
     private func header(_ project: Project) -> some View {
         let machines = Set(project.places.map(\.machine)).sorted().joined(separator: " and ")
-        return HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 10) {
-                    ProjectDot(name: project.name, size: 12)
-                    Text(project.name).font(Look.title).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
+        let titleBlock = VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                ProjectDot(name: project.name, size: 12)
+                Text(project.name).font(Look.title).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
+            }
+            if !machines.isEmpty {
+                Text("On \(machines)").font(.subheadline).foregroundStyle(Look.ink3)
+            }
+        }
+        return Group {
+            #if os(macOS)
+            if effectiveWidth > 0 && effectiveWidth < 600 {
+                VStack(alignment: .leading, spacing: 12) {
+                    parts
+                    titleBlock
                 }
-                if !machines.isEmpty {
-                    Text("On \(machines)").font(.subheadline).foregroundStyle(Look.ink3)
+            } else {
+                HStack(alignment: .top, spacing: 16) {
+                    titleBlock
+                    Spacer(minLength: 8)
+                    parts
                 }
             }
-            Spacer(minLength: 8)
-            #if os(macOS)
-            parts
+            #else
+            titleBlock
             #endif
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
     private func summaryBand(_ project: Project) -> some View {
@@ -447,11 +492,12 @@ struct ProjectView: View {
                 ForEach(project.pulls) { pull in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if let url = URL(string: pull.url), url.scheme == "https" {
-                            Link(destination: url) {
+                            Button { openURL(url) } label: {
                                 Text(Shipped(kind: "", title: pull.title, url: "", at: 0).words)
                                     .font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
                                     .lineLimit(2).multilineTextAlignment(.leading)
                             }
+                            .buttonStyle(.plain).accessibilityAddTraits(.isLink)
                         } else {
                             Text(Shipped(kind: "", title: pull.title, url: "", at: 0).words)
                                 .font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
@@ -568,7 +614,7 @@ struct DesignCard: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text(title).font(Look.name).foregroundStyle(Look.ink)
                     Spacer()
-                    if let remove { Button("Remove", role: .destructive, action: remove).buttonStyle(.borderless).foregroundStyle(Look.bad) }
+                    if let remove { Button("Remove", role: .destructive, action: remove).buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.bad) }
                 }
             }
             Text(design.summary).font(.subheadline).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
@@ -607,7 +653,7 @@ struct WorkButton: View {
         if model.board.busy.contains(name) {
             HStack(spacing: OrivSpacing.small) { ProgressView().controlSize(.small); Text("Working…").font(.subheadline).foregroundStyle(Look.ink3) }
         } else {
-            Button(title) { Task { _ = await model.attempt(work) } }.buttonStyle(.glass)
+            Button(title) { Task { _ = await model.attempt(work) } }.glassButton()
         }
     }
 }

@@ -32,7 +32,7 @@ struct ChiefTodayCard: View {
                     Text("Daily brief and suggested next steps").font(.footnote).foregroundStyle(Look.ink2)
                 }
                 Spacer(minLength: 8)
-                NavigationLink("Turn on", value: Spot.chief).buttonStyle(.glass).controlSize(.small)
+                NavigationLink("Turn on", value: Spot.chief).glassButton().controlSize(.small)
             }
             .tonalBand(padding: 14)
         }
@@ -40,7 +40,7 @@ struct ChiefTodayCard: View {
 
     private var chiefLabel: String {
         guard let at = chief.brief?.at, at > 0 else { return "Chief" }
-        return "Chief, \(at.date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute()))"
+        return "Chief, \(Look.clock(at.date))"
     }
 }
 
@@ -50,6 +50,12 @@ struct ChiefView: View {
     @State private var lastDecision = ""
     @State private var loadingPending = false
     @State private var width: CGFloat = 0
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardWidth) private var offscreenWidth
+    private var effectiveWidth: CGFloat { offscreenWidth ?? width }
+    #else
+    private var effectiveWidth: CGFloat { width }
+    #endif
 
     var body: some View {
         if let chief = model.board.chief {
@@ -71,7 +77,7 @@ struct ChiefView: View {
                     suggestionsAndNotes(chief)
                     brief(chief)
                     #endif
-                    ChiefAskView(answers: chief.recentAsks, wide: width >= 700)
+                    ChiefAskView(answers: chief.recentAsks, wide: effectiveWidth >= 700)
                     footer(chief)
                 }
             } trailing: {
@@ -93,21 +99,23 @@ struct ChiefView: View {
 
     @ViewBuilder private func headerMeta(_ chief: ChiefSnapshot) -> some View {
         #if os(macOS)
-        HStack(spacing: 14) {
-            if !chief.on {
-                Text("Off")
-            } else {
-                if let at = chief.brief?.at, at > 0 {
-                    Text("Written \(at.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())")
-                }
-                if chief.state != "working", let next = chief.nextBrief ?? chief.nextWake, next > 0 {
-                    Text(chief.lastProblem.isEmpty
-                         ? "Next brief \(next.date, format: .relative(presentation: .named))"
-                         : "Next try \(next.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())")
+        if effectiveWidth == 0 || effectiveWidth >= 500 {
+            HStack(spacing: 14) {
+                if !chief.on {
+                    Text("Off")
+                } else {
+                    if let at = chief.brief?.at, at > 0 {
+                        Text("Written \(Look.clock(at.date))")
+                    }
+                    if chief.state != "working", let next = chief.nextBrief ?? chief.nextWake, next > 0 {
+                        Text(chief.lastProblem.isEmpty
+                             ? "Next brief \(Look.clock(next.date))"
+                             : "Next try \(Look.clock(next.date))")
+                    }
                 }
             }
+            .font(.subheadline.weight(.medium)).foregroundStyle(Look.ink3).monospacedDigit().padding(.top, 5)
         }
-        .font(.subheadline.weight(.medium)).foregroundStyle(Look.ink3).monospacedDigit().padding(.top, 5)
         #else
         EmptyView()
         #endif
@@ -115,7 +123,7 @@ struct ChiefView: View {
 
     private func failureText(_ chief: ChiefSnapshot) -> String {
         if let next = chief.nextWake ?? chief.nextBrief, next > 0 {
-            let when = next.date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+            let when = Look.clock(next.date)
             return "\(chief.lastProblem) Next try at \(when)."
         }
         return chief.lastProblem
@@ -137,7 +145,7 @@ struct ChiefView: View {
             }
             .focusCard(padding: 22)
 
-            let columns = width >= 660 ? Array(repeating: GridItem(.flexible(), spacing: 28, alignment: .top), count: 3)
+            let columns = effectiveWidth >= 660 ? Array(repeating: GridItem(.flexible(), spacing: 28, alignment: .top), count: 3)
                 : [GridItem(.flexible(), alignment: .top)]
             LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
                 offPoint("Daily brief", "Summarises what needs you first, what stalled, and upcoming risks.")
@@ -159,7 +167,7 @@ struct ChiefView: View {
             }
         }
         .mainButton().disabled(changing)
-        NavigationLink("Chief settings", value: Spot.chiefSettings).buttonStyle(.glass).controlSize(.large)
+        NavigationLink("Chief settings", value: Spot.chiefSettings).glassButton().controlSize(.large)
     }
 
     private func offPoint(_ title: String, _ text: String) -> some View {
@@ -170,15 +178,14 @@ struct ChiefView: View {
     }
 
     @ViewBuilder private func brief(_ chief: ChiefSnapshot) -> some View {
-        let written: String? = chief.brief.flatMap { $0.at > 0 ? "Written \($0.at.date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute()))" : nil }
-        OpenSection("Morning brief", underlined: false, content: {
+        let content = Group {
             if let brief = chief.brief, let headline = brief.headline, !headline.text.isEmpty {
                 let thenLines = (brief.needs + brief.moved).filter { !$0.text.isEmpty }
                 let allStatements = [headline] + thenLines + (brief.risk.map { [$0] } ?? [])
                 let sources = allStatements.flatMap { $0.evidence.map(\.readable).filter { !$0.isEmpty } }
 
                 VStack(alignment: .leading, spacing: 12) {
-                    if width >= 700 {
+                    if effectiveWidth >= 700 {
                         HStack(alignment: .top, spacing: 20) {
                             briefColumn("First", tone: Look.brand, lines: [headline.text], lead: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -193,6 +200,7 @@ struct ChiefView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
                             briefColumn("First", tone: Look.brand, lines: [headline.text], lead: true)
@@ -235,9 +243,16 @@ struct ChiefView: View {
                 }
                 .foregroundStyle(Look.ink).tonalBand()
             }
-        }, trailing: {
-            if let written { Text(written).font(.footnote).foregroundStyle(Look.ink3).monospacedDigit() }
-        })
+        }
+
+        if effectiveWidth >= 700 {
+            content
+        } else {
+            let written: String? = chief.brief.flatMap { $0.at > 0 ? "Written \(Look.clock($0.at.date))" : nil }
+            OpenSection("Morning brief", underlined: false, content: { content }, trailing: {
+                if let written { Text(written).font(.footnote).foregroundStyle(Look.ink3).monospacedDigit() }
+            })
+        }
     }
 
     private func briefColumn(_ label: String, tone: Color, lines: [String], lead: Bool = false) -> some View {
@@ -258,12 +273,23 @@ struct ChiefView: View {
         let count = visible.count + notesList.count
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Suggestions").font(Look.heading).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
-                if count > 0 { Tag("\(count)", tone: .brand) }
-                Spacer(minLength: 8)
-                if count > 0 {
-                    Text("Nothing is sent or added without you").font(.footnote).foregroundStyle(Look.ink3)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Suggestions").font(Look.heading).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
+                    if count > 0 { Tag("\(count)", tone: .brand) }
+                    Spacer(minLength: 8)
+                    if count > 0 {
+                        Text("Nothing is sent or added without you").font(.footnote).foregroundStyle(Look.ink3).lineLimit(1)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Suggestions").font(Look.heading).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
+                        if count > 0 { Tag("\(count)", tone: .brand) }
+                    }
+                    if count > 0 {
+                        Text("Nothing is sent or added without you").font(.footnote).foregroundStyle(Look.ink3)
+                    }
                 }
             }
 
@@ -283,7 +309,7 @@ struct ChiefView: View {
                     ForEach(messages) { suggestion in
                         ChiefSuggestionRow(suggestion: suggestion) { lastDecision = $0 }.focusCard()
                     }
-                    if width >= 700, ideas.count + notesList.count >= 2 {
+                    if effectiveWidth >= 700, ideas.count + notesList.count >= 2 {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12, alignment: .top), GridItem(.flexible(), spacing: 12, alignment: .top)], spacing: 12) {
                             ForEach(ideas) { suggestion in
                                 ChiefSuggestionRow(suggestion: suggestion) { lastDecision = $0 }.focusCard()
@@ -305,7 +331,7 @@ struct ChiefView: View {
             }
 
             if chief.omittedCount > 0 && model.chiefPending == nil {
-                Button("\(chief.omittedCount) more", action: loadPending).buttonStyle(.glass).disabled(loadingPending)
+                Button("\(chief.omittedCount) more", action: loadPending).glassButton().disabled(loadingPending)
             }
         }
     }
@@ -313,7 +339,7 @@ struct ChiefView: View {
     private func footer(_ chief: ChiefSnapshot) -> some View {
         let spend = "Spent today \(chiefCost(chief.dollarsToday)) of \(chiefCost(chief.dailyDollars))"
         return Group {
-            if width >= 700 {
+            if effectiveWidth >= 700 {
                 VStack(spacing: 12) {
                     Rectangle().fill(Look.line).frame(height: 0.5)
                     HStack(spacing: 22) {
@@ -432,29 +458,30 @@ struct ChiefSuggestionRow: View {
                 Text("May already be in the chat. Open the chat to check.").font(.subheadline).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
                 if let at = suggestion.session {
                     NavigationLink("Open chat") { ChatScreen(target: .thread(at), title: session?.title ?? "Session chat") }
-                        .buttonStyle(.glass).accessibilityLabel("Open chat for \(suggestion.title)")
+                        .glassButton().accessibilityLabel("Open chat for \(suggestion.title)")
                 }
             } else if suggestion.status == "mayHaveBeenAdded" {
                 Text("May have been added. Check the project's tasks.").font(.subheadline).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
                 if model.project(suggestion.project) != nil {
-                    NavigationLink("Open project", value: Spot.project(suggestion.project)).buttonStyle(.glass)
+                    NavigationLink("Open project", value: Spot.project(suggestion.project)).glassButton()
                 }
             } else {
                 let problem = status.isEmpty ? suggestion.decisionReason : status
                 if !problem.isEmpty { Text(problem).font(.footnote).foregroundStyle(Look.warn) }
                 ChiefButtons {
                     Button(action) { decide("approve", shown: suggestion) }
-                        .buttonStyle(.glassProminent).tint(Look.brandFill)
+                        .accentButton()
                         .disabled(suggestion.message && session == nil)
                         .accessibilityLabel("\(action): \(suggestion.title)")
                     Button("Edit") {
                         draft = suggestion.message ? suggestion.text : suggestion.title
                         editor = Editor(shown: suggestion, declining: false)
                     }
-                    .buttonStyle(.glass)
+                    .glassButton()
                     .accessibilityLabel("Edit \(suggestion.title)")
                     Button("Decline") { draft = ""; editor = Editor(shown: suggestion, declining: true) }
-                        .buttonStyle(.borderless).foregroundStyle(Look.ink2)
+                        .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink2)
+                        .padding(.horizontal, 6)
                         .accessibilityLabel("Decline \(suggestion.title)")
                 }
                 .disabled(sending || !model.chiefEnabled)
@@ -575,7 +602,7 @@ struct ChiefAskView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 field
-                Button("Ask", action: ask).buttonStyle(.glass).disabled(sending || empty || !model.chiefEnabled)
+                Button("Ask", action: ask).glassButton().disabled(sending || empty || !model.chiefEnabled)
             }
             if queued { Text("Question queued.").font(.footnote).foregroundStyle(Look.ink3) }
         }

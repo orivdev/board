@@ -8,6 +8,9 @@ struct ConnectView: View {
     @State var code = ""
     @State private var problem: String?
     @State private var working = false
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
     #if os(iOS)
     @State private var cloud = Cloud.container != nil
     #else
@@ -81,16 +84,29 @@ struct ConnectView: View {
     private func field(_ title: String, label: String, example: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
-            TextField(label, text: text, prompt: Text(example))
-                .textFieldStyle(.plain).font(.subheadline.monospaced())
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
+            Group {
+                #if DEBUG && os(macOS)
+                if offscreen {
+                    OffscreenControl.field(text.wrappedValue, placeholder: example, monospaced: true)
+                } else {
+                    TextField(label, text: text, prompt: Text(example))
+                        .textFieldStyle(.plain).font(.subheadline.monospaced())
+                        .autocorrectionDisabled()
+                        .accessibilityLabel(label)
+                }
+                #else
+                TextField(label, text: text, prompt: Text(example))
+                    .textFieldStyle(.plain).font(.subheadline.monospaced())
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .accessibilityLabel(label)
                 #endif
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Look.inset, in: .rect(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
-                .accessibilityLabel(label)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(Look.inset, in: .rect(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
         }
     }
 
@@ -108,7 +124,10 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     var isSheet = false
     #if DEBUG
-    var sampleDevices: [String]?
+    let sampleDevices: [String]?
+    #endif
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
     #endif
 
     @State private var settings = BoardSettings()
@@ -118,6 +137,18 @@ struct SettingsView: View {
     @State private var devices: [String] = []
     @State private var code: String?
     @State private var removing: String?
+
+    #if DEBUG
+    init(isSheet: Bool = false, sampleSettings: BoardSettings? = nil, sampleDevices: [String]? = nil) {
+        self.isSheet = isSheet
+        self.sampleDevices = sampleDevices
+        if let sampleSettings {
+            _settings = State(initialValue: sampleSettings)
+            _loaded = State(initialValue: true)
+        }
+        if let sampleDevices { _devices = State(initialValue: sampleDevices) }
+    }
+    #endif
 
     var body: some View {
         Group {
@@ -224,7 +255,15 @@ struct SettingsView: View {
                         Text("Updates active projects every 30 min").font(.caption).foregroundStyle(Look.ink3)
                     }
                     Spacer()
-                    Toggle("Keep summaries up to date", isOn: $settings.autoSummaries).labelsHidden()
+                    #if DEBUG && os(macOS)
+                    if offscreen {
+                        OffscreenControl.toggleSwitch(settings.autoSummaries)
+                    } else {
+                        Toggle("Keep summaries up to date", isOn: $settings.autoSummaries).labelsHidden().toggleStyle(.switch).tint(Look.brandFill)
+                    }
+                    #else
+                    Toggle("Keep summaries up to date", isOn: $settings.autoSummaries).labelsHidden().toggleStyle(.switch).tint(Look.brandFill)
+                    #endif
                 }
                 if let today = boardSettings.summaryDollarsToday, let month = boardSettings.summaryDollarsThisMonth {
                     HStack {
@@ -250,7 +289,7 @@ struct SettingsView: View {
                         Text("Locks the app when you leave it").font(.caption).foregroundStyle(Look.ink3)
                     }
                     Spacer()
-                    Toggle("Ask for Face ID", isOn: $lock).labelsHidden()
+                    Toggle("Ask for Face ID", isOn: $lock).labelsHidden().tint(Look.brandFill)
                 }
             }
         }
@@ -267,7 +306,7 @@ struct SettingsView: View {
                         Text("Reaches the Board through your private iCloud").font(.caption).foregroundStyle(Look.ink3)
                     }
                     Spacer()
-                    Toggle("Pass messages on for my iPhone", isOn: Bindable(model).relaying).labelsHidden()
+                    Toggle("Pass messages on for my iPhone", isOn: Bindable(model).relaying).labelsHidden().toggleStyle(.switch).tint(Look.brandFill)
                 }
                 if let problem = model.relayProblem {
                     Text(problem).font(.subheadline).foregroundStyle(Look.warn)
@@ -304,7 +343,7 @@ struct SettingsView: View {
                         Text(device).font(.subheadline).foregroundStyle(Look.ink)
                         Spacer()
                         Button("Remove", role: .destructive) { removing = device }
-                            .buttonStyle(.borderless).foregroundStyle(Look.bad)
+                            .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.bad)
                     }
                 }
             }
@@ -314,7 +353,7 @@ struct SettingsView: View {
                 Button("Connect another device") {
                     Task { await model.attempt { code = try await model.newCode() } }
                 }
-                .buttonStyle(.glass).controlSize(.small)
+                .glassButton().controlSize(.small)
             }
             #endif
         }
@@ -353,7 +392,7 @@ struct SettingsView: View {
                     Text(model.address).font(.subheadline.monospaced()).foregroundStyle(Look.ink2).textSelection(.enabled)
                 }
                 Button("Disconnect this device", role: .destructive) { leaving = true }
-                    .buttonStyle(.borderless).foregroundStyle(Look.bad).font(.subheadline.weight(.medium))
+                    .buttonStyle(.plain).foregroundStyle(Look.bad).font(.subheadline.weight(.medium))
             }
         }
     }

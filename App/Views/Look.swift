@@ -76,6 +76,14 @@ enum Look {
     #endif
     static var heading: Font { .system(.headline, design: .rounded, weight: .bold) }
     static var name: Font { .system(.headline, weight: .semibold) }
+
+    static func clock(_ date: Date) -> String {
+        date.formatted(Date.VerbatimFormatStyle(
+            format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+            timeZone: .current,
+            calendar: .current
+        ))
+    }
 }
 
 extension Color {
@@ -107,11 +115,35 @@ private struct RaisedSurface: ViewModifier {
 }
 
 extension View {
-    func mainButton() -> some View { buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.large) }
+    func mainButton() -> some View { accentButton(large: true) }
+
+    @ViewBuilder func accentButton(large: Bool = false) -> some View {
+        #if DEBUG && os(macOS)
+        modifier(OffscreenGlassModifier(prominent: true, large: large))
+        #else
+        if large {
+            buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.large)
+        } else {
+            buttonStyle(.glassProminent).tint(Look.brandFill)
+        }
+        #endif
+    }
+
+    @ViewBuilder func glassButton() -> some View {
+        #if DEBUG && os(macOS)
+        modifier(OffscreenGlassModifier(prominent: false, large: false))
+        #else
+        buttonStyle(.glass)
+        #endif
+    }
 
     func focusCard(padding: CGFloat = 18) -> some View {
         self.padding(padding).frame(maxWidth: .infinity, alignment: .leading)
             .modifier(RaisedSurface(radius: Look.cardRadius))
+    }
+
+    func focusSheetChrome() -> some View {
+        modifier(RaisedSurface(radius: Look.sheetRadius))
     }
 
     func tonalBand(padding: CGFloat = 16) -> some View {
@@ -136,6 +168,100 @@ extension View {
 #if DEBUG && os(macOS)
 extension EnvironmentValues {
     @Entry var offscreenBoardPicture = false
+    @Entry var offscreenBoardWidth: CGFloat? = nil
+}
+
+/// Pure-SwiftUI visual stand-ins used ONLY during offscreen ImageRenderer snapshots where AppKit controls draw ⊘.
+private struct OffscreenGlassModifier: ViewModifier {
+    var prominent: Bool
+    var large: Bool
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.controlSize) private var controlSize
+
+    func body(content: Content) -> some View {
+        if offscreen {
+            content.buttonStyle(OffscreenCapsuleButtonStyle(prominent: prominent, large: large, small: controlSize == .small, enabled: enabled))
+        } else if prominent {
+            if large {
+                content.buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.large)
+            } else {
+                content.buttonStyle(.glassProminent).tint(Look.brandFill)
+            }
+        } else {
+            content.buttonStyle(.glass)
+        }
+    }
+}
+
+private struct OffscreenCapsuleButtonStyle: ButtonStyle {
+    var prominent: Bool
+    var large: Bool
+    var small: Bool
+    var enabled: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    func makeBody(configuration: Configuration) -> some View {
+        let padH: CGFloat = large ? 18 : small ? 12 : 14
+        let padV: CGFloat = large ? 9 : small ? 5 : 7
+        let fill: Color = prominent
+            ? (enabled ? Look.brandFill : Look.band)
+            : (scheme == .dark ? Look.surface.opacity(0.95) : Look.surface)
+        let ink: Color = prominent
+            ? (enabled ? .white : Look.ink3)
+            : (enabled ? Look.ink : Look.ink3)
+        let border: Color = prominent
+            ? (enabled ? .clear : Look.line)
+            : (scheme == .dark ? Look.surfaceBorderDark : Look.lineStrong)
+        return configuration.label
+            .font(.system(small ? .footnote : .subheadline, design: .rounded, weight: .semibold))
+            .foregroundStyle(ink)
+            .padding(.horizontal, padH).padding(.vertical, padV)
+            .background(fill, in: .capsule)
+            .overlay { Capsule().strokeBorder(border, lineWidth: 1) }
+    }
+}
+
+enum OffscreenControl {
+    static func toggleSwitch(_ on: Bool) -> some View {
+        Capsule()
+            .fill(on ? Look.brandFill : Look.track)
+            .frame(width: 40, height: 22)
+            .overlay(alignment: on ? .trailing : .leading) {
+                Circle().fill(.white).frame(width: 18, height: 18).padding(2)
+            }
+    }
+
+    static func field(_ text: String, placeholder: String, monospaced: Bool = false, lines: Int = 1) -> some View {
+        let shown = text.isEmpty ? placeholder : text
+        return Text(verbatim: shown)
+            .font(monospaced ? .subheadline.monospaced() : .body)
+            .foregroundStyle(text.isEmpty ? Look.ink3 : Look.ink)
+            .frame(maxWidth: .infinity, minHeight: lines > 1 ? CGFloat(lines) * 20 : nil, alignment: .topLeading)
+    }
+
+    static func segmented(_ items: [String], selected: Int) -> some View {
+        HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, title in
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(idx == selected ? Look.ink : Look.ink2)
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(idx == selected ? Look.surface : .clear, in: .capsule)
+            }
+        }
+        .padding(3)
+        .background(Look.band, in: .capsule)
+        .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.5) }
+    }
+
+    static func chip(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.subheadline.weight(.medium)).monospacedDigit()
+            .foregroundStyle(Look.ink)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Look.band, in: .rect(cornerRadius: 8))
+    }
 }
 #endif
 
@@ -166,11 +292,20 @@ struct Screen<Content: View, Trailing: View>: View {
 
     #if DEBUG && os(macOS)
     @Environment(\.offscreenBoardPicture) private var offscreen
+    @Environment(\.offscreenBoardWidth) private var offscreenWidth
     #endif
+
+    private var effectiveWidth: CGFloat {
+        #if DEBUG && os(macOS)
+        return offscreenWidth ?? availableWidth
+        #else
+        return availableWidth
+        #endif
+    }
 
     private var effectiveMaxWidth: CGFloat {
         #if os(macOS)
-        if wideCap, availableWidth > 1280 { return min(1120, availableWidth - 160) }
+        if wideCap, effectiveWidth > 1280 { return min(1120, effectiveWidth - 160) }
         return width
         #else
         return width
@@ -179,7 +314,8 @@ struct Screen<Content: View, Trailing: View>: View {
 
     private var horizontalPadding: CGFloat {
         #if os(macOS)
-        return availableWidth > 0 && availableWidth < 760 ? 24 : 40
+        if effectiveWidth > 0 && effectiveWidth < 460 { return 18 }
+        return effectiveWidth > 0 && effectiveWidth < 760 ? 24 : 40
         #else
         return 18
         #endif
@@ -315,21 +451,50 @@ struct SplitColumns<Left: View, Right: View>: View {
     var spacing: CGFloat = 40
     @ViewBuilder var left: Left
     @ViewBuilder var right: Right
-    @State private var width: CGFloat = 0
 
     var body: some View {
-        Group {
-            if width >= 700 {
-                HStack(alignment: .top, spacing: spacing) {
-                    VStack(alignment: .leading, spacing: Look.gap) { left }.frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: .leading, spacing: Look.gap) { right }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: Look.gap) { left; right }
-            }
+        TwoColumnLayout(columnSpacing: spacing, rowSpacing: Look.gap) {
+            VStack(alignment: .leading, spacing: Look.gap) { left }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: Look.gap) { right }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+    }
+}
+
+private struct TwoColumnLayout: Layout {
+    var columnSpacing: CGFloat
+    var rowSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 800
+        if width >= 700, subviews.count == 2 {
+            let col = (width - columnSpacing) / 2
+            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: col, height: nil))
+            let s1 = subviews[1].sizeThatFits(ProposedViewSize(width: col, height: nil))
+            return CGSize(width: width, height: max(s0.height, s1.height))
+        }
+        var height: CGFloat = 0
+        for (i, sub) in subviews.enumerated() {
+            let s = sub.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if i > 0, s.height > 0 { height += rowSpacing }
+            height += s.height
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        if bounds.width >= 700, subviews.count == 2 {
+            let col = (bounds.width - columnSpacing) / 2
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.minY), proposal: ProposedViewSize(width: col, height: nil))
+            subviews[1].place(at: CGPoint(x: bounds.minX + col + columnSpacing, y: bounds.minY), proposal: ProposedViewSize(width: col, height: nil))
+            return
+        }
+        var y = bounds.minY
+        for sub in subviews {
+            let s = sub.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            sub.place(at: CGPoint(x: bounds.minX, y: y), proposal: ProposedViewSize(width: bounds.width, height: nil))
+            if s.height > 0 { y += s.height + rowSpacing }
+        }
     }
 }
 

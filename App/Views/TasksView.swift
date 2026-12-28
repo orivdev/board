@@ -6,6 +6,9 @@ struct TasksView: View {
     @Environment(BoardModel.self) private var model
     @State private var only: String?
     @State private var adding = false
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
 
     var body: some View {
         let projects = model.board.projects.filter { !$0.tasks.isEmpty && (only == nil || only == $0.id) }
@@ -32,29 +35,71 @@ struct TasksView: View {
     }
 
     private var filter: some View {
-        ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: OrivSpacing.small) {
+        let allProjects = model.board.projects.filter { !$0.tasks.isEmpty }
+        return Group {
+            #if DEBUG && os(macOS)
+            if offscreen {
                 HStack(spacing: OrivSpacing.small) {
-                    pill("All", nil)
-                    ForEach(model.board.projects.filter { !$0.tasks.isEmpty }) { pill($0.name, $0.id) }
+                    pill("All", nil).fixedSize()
+                    ForEach(allProjects.prefix(5)) { pill($0.name, $0.id).fixedSize() }
                 }
                 .padding(.vertical, OrivSpacing.xs)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clipped()
+            } else {
+                ScrollView(.horizontal) {
+                    GlassEffectContainer(spacing: OrivSpacing.small) {
+                        HStack(spacing: OrivSpacing.small) {
+                            pill("All", nil)
+                            ForEach(allProjects) { pill($0.name, $0.id) }
+                        }
+                        .padding(.vertical, OrivSpacing.xs)
+                    }
+                }
+                .scrollIndicators(.hidden).scrollClipDisabled()
             }
+            #else
+            ScrollView(.horizontal) {
+                GlassEffectContainer(spacing: OrivSpacing.small) {
+                    HStack(spacing: OrivSpacing.small) {
+                        pill("All", nil)
+                        ForEach(allProjects) { pill($0.name, $0.id) }
+                    }
+                    .padding(.vertical, OrivSpacing.xs)
+                }
+            }
+            .scrollIndicators(.hidden).scrollClipDisabled()
+            #endif
         }
-        .scrollIndicators(.hidden).scrollClipDisabled()
     }
 
     private func pill(_ name: String, _ id: String?) -> some View {
         let on = only == id
-        return Button { withAnimation(.snappy) { only = id } } label: {
-            HStack(spacing: 6) {
-                if id != nil { ProjectDot(name: name, size: 8) }
-                Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(on ? .white : Look.ink)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 8).contentShape(.capsule)
+        let label = HStack(spacing: 6) {
+            if id != nil { ProjectDot(name: name, size: 8) }
+            Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(on ? .white : Look.ink)
         }
-        .buttonStyle(.plain)
-        .glassEffect(on ? .regular.tint(Look.brandFill).interactive() : .regular.interactive(), in: .capsule)
+        .padding(.horizontal, 14).padding(.vertical, 8).contentShape(.capsule)
+        return Group {
+            #if DEBUG && os(macOS)
+            if offscreen {
+                Button { withAnimation(.snappy) { only = id } } label: {
+                    label
+                        .background(on ? Look.brandFill : Look.surface, in: .capsule)
+                        .overlay { Capsule().strokeBorder(on ? .clear : Look.lineStrong, lineWidth: 1) }
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button { withAnimation(.snappy) { only = id } } label: { label }
+                    .buttonStyle(.plain)
+                    .glassEffect(on ? .regular.tint(Look.brandFill).interactive() : .regular.interactive(), in: .capsule)
+            }
+            #else
+            Button { withAnimation(.snappy) { only = id } } label: { label }
+                .buttonStyle(.plain)
+                .glassEffect(on ? .regular.tint(Look.brandFill).interactive() : .regular.interactive(), in: .capsule)
+            #endif
+        }
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
@@ -144,19 +189,12 @@ struct TaskRow: View {
                     .strikethrough(done, color: Look.ink3.opacity(0.6))
                     .fixedSize(horizontal: false, vertical: true)
                 if showsProject || !item.note.isEmpty {
-                    HStack(spacing: 8) {
-                        if showsProject {
-                            HStack(spacing: 5) {
-                                ProjectDot(name: project.name, size: 7)
-                                Text(project.name).font(.subheadline).foregroundStyle(Look.ink3)
-                            }
-                        }
-                        if !item.note.isEmpty {
-                            Text(item.note.prefix(1).uppercased() + item.note.dropFirst())
-                                .font(.subheadline)
-                                .foregroundStyle(item.you ? Look.warn : Look.ink3)
-                        }
-                    }
+                    let noteText = Text(item.note.prefix(1).uppercased() + item.note.dropFirst())
+                        .foregroundStyle(item.you ? Look.warn : Look.ink3)
+                    let projectText = Text("\(Text(Image(systemName: "circle.fill")).font(.system(size: 7)).foregroundStyle(Look.hue(project.name)).baselineOffset(1.5))  \(project.name)")
+                    (showsProject && !item.note.isEmpty ? Text("\(projectText)   \(noteText)") : showsProject ? projectText : noteText)
+                        .font(.subheadline).foregroundStyle(Look.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -167,7 +205,7 @@ struct TaskRow: View {
                 NavigationLink(value: Spot.project(project.id)) {
                     Text("Open chat")
                 }
-                .buttonStyle(.glass).controlSize(.small)
+                .glassButton().controlSize(.small)
             }
             #endif
             if done { Ago(at: item.at) }

@@ -82,7 +82,7 @@ struct DayStrip: View {
             ForEach(Array(stride(from: 0, to: Int(total.rounded(.up)), by: step)), id: \.self) { hour in
                 let x = Double(hour) / total * width
                 if x < width - 48 {
-                    Text(from.addingTimeInterval(Double(hour) * 3600), format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+                    Text(Look.clock(from.addingTimeInterval(Double(hour) * 3600)))
                         .fixedSize().position(x: lead + max(16, x), y: 8)
                 }
             }
@@ -102,6 +102,7 @@ struct DayStrip: View {
 
 /// Merged or released work, resting directly on Look.canvas.
 struct ShippedList: View {
+    @Environment(\.openURL) private var openURL
     var items: [(Project, Shipped)]
     var showsProject = true
     var limit = 6
@@ -114,11 +115,11 @@ struct ShippedList: View {
                     Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(Look.ok).accessibilityHidden(true)
                     Group {
                         if let url = URL(string: item.url), url.scheme == "https" {
-                            Link(destination: url) {
+                            Button { openURL(url) } label: {
                                 Text(item.words).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
                                     .lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .help("Open on GitHub")
+                            .buttonStyle(.plain).help("Open on GitHub").accessibilityAddTraits(.isLink)
                         } else {
                             Text(item.words).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
                                 .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
@@ -133,7 +134,7 @@ struct ShippedList: View {
             }
             if items.count > limit {
                 Button(all ? "Show fewer" : "Show all \(items.count)") { withAnimation(.snappy) { all.toggle() } }
-                    .buttonStyle(.borderless).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
+                    .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
             }
         }
     }

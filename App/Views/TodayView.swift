@@ -3,8 +3,18 @@ import SwiftUI
 
 struct TodayView: View {
     @Environment(BoardModel.self) private var model
-    @State private var allNeeds = false
+    @State private var allNeeds: Bool
     @State private var screenWidth: CGFloat = 0
+
+    init(allNeeds: Bool = false) {
+        _allNeeds = State(initialValue: allNeeds)
+    }
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardWidth) private var offscreenWidth
+    private var effectiveWidth: CGFloat { offscreenWidth ?? screenWidth }
+    #else
+    private var effectiveWidth: CGFloat { screenWidth }
+    #endif
 
     private var heading: String {
         let asks = model.board.needs.count
@@ -15,7 +25,7 @@ struct TodayView: View {
 
     private var macCap: Int {
         #if os(macOS)
-        3
+        effectiveWidth > 0 && effectiveWidth < 500 ? 2 : 3
         #else
         2
         #endif
@@ -25,9 +35,10 @@ struct TodayView: View {
         let board = model.board
         let start = Calendar.current.startOfDay(for: .now).timeIntervalSince1970 * 1000
         let worked = board.projects.filter { p in p.spans.contains { $0.count == 2 && $0[1] >= start } || p.shipped.contains { $0.at >= start } }
+        let needingIds = Set(board.needs.compactMap { $0.project.isEmpty ? nil : $0.project })
         let working = board.projects.filter { $0.state == "running" }
         let waiting = board.projects.filter { $0.state == "waiting" }
-        let quiet = board.projects.filter { !$0.isMoving }
+        let quiet = board.projects.filter { !$0.isMoving && !needingIds.contains($0.id) }
         let shipped = board.projects.flatMap { p in p.shipped.filter { $0.at >= start }.map { (p, $0) } }.sorted { $0.1.at > $1.1.at }
         let shownNeeds = allNeeds ? board.needs : Array(board.needs.prefix(macCap))
         let workingMeta = [working.isEmpty ? nil : "\(working.count) working", waiting.isEmpty ? nil : "\(waiting.count) waiting"].compactMap(\.self).joined(separator: ", ")
@@ -39,10 +50,14 @@ struct TodayView: View {
             ProblemBar()
 
             if !board.needs.isEmpty {
-                FocusSheet {
-                    ForEach(shownNeeds) { need in NeedRow(need: need) }
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(shownNeeds.enumerated()), id: \.element.id) { index, need in
+                        if index > 0 { Rectangle().fill(Look.line).frame(height: 0.5) }
+                        NeedRow(need: need).padding(.vertical, 15).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if board.needs.count > macCap {
                         let rest = board.needs.count - macCap
+                        Rectangle().fill(Look.line).frame(height: 0.5)
                         HStack {
                             if !allNeeds {
                                 let names = board.needs.dropFirst(macCap).compactMap { model.project($0.project)?.name }
@@ -54,17 +69,20 @@ struct TodayView: View {
                             Button(allNeeds ? "Show fewer" : "Show all \(board.needs.count)") {
                                 withAnimation(.snappy) { allNeeds.toggle() }
                             }
-                            .buttonStyle(.glass).controlSize(.small)
+                            .glassButton().controlSize(.small)
                         }
+                        .padding(.vertical, 15).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                .padding(.horizontal, 20).padding(.vertical, 2)
+                .focusSheetChrome()
             }
 
             if let chief = board.chief { ChiefTodayCard(chief: chief) }
 
             if working.count >= 5 {
                 OpenSection("Working") {
-                    WorkingList(working: working, waiting: waiting, twoColumns: screenWidth >= 700)
+                    WorkingList(working: working, waiting: waiting, twoColumns: effectiveWidth >= 700)
                 } trailing: {
                     Text(workingMeta).font(.footnote).foregroundStyle(Look.ink3)
                 }
@@ -111,11 +129,13 @@ struct TodayView: View {
             }
         } trailing: {
             #if os(macOS)
-            HStack(spacing: 12) {
-                Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
-                if board.at > 0 { Text(board.at.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute()).monospacedDigit() }
+            if effectiveWidth == 0 || effectiveWidth >= 500 {
+                HStack(spacing: 12) {
+                    Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
+                    if board.at > 0 { Text(Look.clock(board.at.date)).monospacedDigit() }
+                }
+                .font(.subheadline.weight(.medium)).foregroundStyle(Look.ink3).padding(.top, 5)
             }
-            .font(.subheadline.weight(.medium)).foregroundStyle(Look.ink3).padding(.top, 5)
             #endif
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { screenWidth = $0 }
@@ -154,7 +174,7 @@ private struct WorkingList: View {
                 ProjectDot(name: project.name, hollow: isWaiting)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(project.name).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
-                    let desc = project.doing.isEmpty ? (isWaiting ? "Waiting for checks to finish" : project.line) : project.doing
+                    let desc = project.doing.isEmpty ? project.line : project.doing
                     if !desc.isEmpty {
                         Text(desc).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(2).multilineTextAlignment(.leading)
                     }
@@ -184,7 +204,7 @@ struct Freshness: View {
     @Environment(BoardModel.self) private var model
     var body: some View {
         if model.board.at > 0 {
-            Text(model.board.at.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+            Text(Look.clock(model.board.at.date))
                 .font(.footnote).foregroundStyle(Look.ink3).monospacedDigit()
         }
     }
@@ -193,6 +213,9 @@ struct Freshness: View {
 struct NeedRow: View {
     @Environment(BoardModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
     var need: Need
     var showsProject = true
     @State private var chosen: [String: Set<String>] = [:]
@@ -230,7 +253,7 @@ struct NeedRow: View {
                 if !need.detail.isEmpty { Text(need.detail).font(.footnote).foregroundStyle(Look.warn).monospacedDigit() }
             }
             Spacer(minLength: 8)
-            NavigationLink("See machines", value: Spot.machines).buttonStyle(.glass).controlSize(.small)
+            NavigationLink("See machines", value: Spot.machines).glassButton().controlSize(.small)
         }
     }
 
@@ -287,7 +310,7 @@ struct NeedRow: View {
                     }
                     Spacer(minLength: 8)
                     if !pending.sending {
-                        Button("Undo") { model.undoQuickAnswer(need.id) }.buttonStyle(.glass)
+                        Button("Undo") { model.undoQuickAnswer(need.id) }.glassButton()
                     }
                 }
             }
@@ -295,20 +318,26 @@ struct NeedRow: View {
     }
 
     @ViewBuilder private func quickContent(_ quick: (question: Question, options: [Question.Option])) -> some View {
-        Text(quick.question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                quickButtons(quick)
-                if quick.question.allowCustomAnswer != false {
-                    Button("Write an answer") { expandedQuick = true }
-                        .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.ink3)
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(quick.question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
+                    if quick.question.allowCustomAnswer != false {
+                        Button("Write an answer") { expandedQuick = true }
+                            .buttonStyle(.plain).font(.footnote).foregroundStyle(Look.ink3)
+                    }
                 }
+                Spacer(minLength: 12)
+                HStack(spacing: 8) { quickButtons(quick) }.fixedSize()
             }
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) { quickButtons(quick) }
-                if quick.question.allowCustomAnswer != false {
-                    Button("Write an answer") { expandedQuick = true }
-                        .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.ink3)
+                Text(quick.question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    quickButtons(quick)
+                    if quick.question.allowCustomAnswer != false {
+                        Button("Write an answer") { expandedQuick = true }
+                            .buttonStyle(.plain).font(.footnote).foregroundStyle(Look.ink3)
+                    }
                 }
             }
         }
@@ -316,9 +345,9 @@ struct NeedRow: View {
 
     @ViewBuilder private func quickButtons(_ quick: (question: Question, options: [Question.Option])) -> some View {
         Button(quick.options[0].label) { model.queueQuickAnswer(need, option: quick.options[0]) }
-            .buttonStyle(.glassProminent).tint(Look.brandFill)
+            .accentButton()
         Button(quick.options[1].label) { model.queueQuickAnswer(need, option: quick.options[1]) }
-            .buttonStyle(.glass)
+            .glassButton()
     }
 
     @ViewBuilder private func fullContent(session: Session?) -> some View {
@@ -349,26 +378,26 @@ struct NeedRow: View {
                         sending = false
                     }
                 }
-                .buttonStyle(.glassProminent).tint(Look.brandFill)
+                .accentButton()
                 .disabled(sending || answers.count < need.questions.count)
                 if expandedQuick {
-                    Button("Back") { expandedQuick = false }.buttonStyle(.borderless).foregroundStyle(Look.ink2)
+                    Button("Back") { expandedQuick = false }.buttonStyle(.plain).foregroundStyle(Look.ink2)
                 }
             }
         } else if need.kind == "task", let project = model.project(need.project),
                   let item = project.tasks.first(where: { need.id == "task:\($0.id)" }) {
             HStack(spacing: 10) {
                 Button("Mark as done") { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } }
-                    .buttonStyle(.glassProminent).tint(Look.brandFill)
+                    .accentButton()
                 if let session {
-                    NavigationLink("Open chat", value: session).buttonStyle(.glass)
+                    NavigationLink("Open chat", value: session).glassButton()
                 } else if showsProject {
-                    NavigationLink("Open project", value: Spot.project(project.id)).buttonStyle(.glass)
+                    NavigationLink("Open project", value: Spot.project(project.id)).glassButton()
                 }
             }
         } else if let session {
             NavigationLink(need.kind == "reply" ? "Reply" : "Open", value: session)
-                .buttonStyle(.glassProminent).tint(Look.brandFill)
+                .accentButton()
         }
     }
 
@@ -422,8 +451,22 @@ struct NeedRow: View {
                 .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
             }
             if question.allowCustomAnswer != false {
-                TextField("Or write your own answer", text: Binding { typed[question.id] ?? "" } set: { typed[question.id] = $0 }, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
+                Group {
+                    #if DEBUG && os(macOS)
+                    if offscreen {
+                        OffscreenControl.field(typed[question.id] ?? "", placeholder: "Or write your own answer")
+                    } else {
+                        TextField("Or write your own answer", text: Binding { typed[question.id] ?? "" } set: { typed[question.id] = $0 }, axis: .vertical)
+                            .textFieldStyle(.plain)
+                    }
+                    #else
+                    TextField("Or write your own answer", text: Binding { typed[question.id] ?? "" } set: { typed[question.id] = $0 }, axis: .vertical)
+                        .textFieldStyle(.plain)
+                    #endif
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(Look.inset, in: .rect(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
             }
         }
     }

@@ -73,7 +73,7 @@ struct RootView: View {
             case .ready: places
             }
         }
-        .tint(Look.brand).buttonBorderShape(.capsule)
+        .buttonBorderShape(.capsule)
         .task {
             #if os(macOS)
             await model.pairFromLaunch()
@@ -154,6 +154,7 @@ struct RootView: View {
                 .badge(item == .today ? model.board.needs.count : item == .chief ? (model.board.chief?.on == true ? model.board.chief?.waiting ?? 0 : 0) : 0)
             }
         }
+        .tint(Look.brand)
         .onChange(of: model.board.chief != nil) { _, supported in
             if !supported, spot == .chief { spot = .today }
         }

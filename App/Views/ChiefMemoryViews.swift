@@ -1,19 +1,20 @@
 import OrivDesign
 import SwiftUI
 
+func plainDate(_ raw: String) -> String {
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withFullDate]
+    guard let date = iso.date(from: raw) else { return raw }
+    return date.formatted(.dateTime.day().month(.abbreviated).year())
+}
+
 func plainNoteSource(_ raw: String) -> String {
     guard raw.hasPrefix("history:") else { return raw }
     let trimmed = raw.dropFirst("history:".count).trimmingCharacters(in: .whitespaces)
     let parts = trimmed.split(separator: " ", maxSplits: 1)
     guard parts.count == 2 else { return "From \(trimmed)" }
     let provider = parts[0].lowercased() == "claude" ? "Claude Code" : String(parts[0])
-    let iso = ISO8601DateFormatter()
-    iso.formatOptions = [.withFullDate]
-    if let date = iso.date(from: String(parts[1])) {
-        let formatted = date.formatted(.dateTime.day().month(.abbreviated).year())
-        return "From \(provider), \(formatted)"
-    }
-    return "From \(provider), \(parts[1])"
+    return "From \(provider), \(plainDate(String(parts[1])))"
 }
 
 /// Standalone raised note card used in Mac Chief 2-column suggestion grid.
@@ -44,13 +45,14 @@ struct ChiefStandaloneNoteCard: View {
             }
             ChiefButtons {
                 Button("Keep") { change(.note("keep", shown: note)) }
-                    .buttonStyle(.glassProminent).tint(Look.brandFill)
+                    .accentButton()
                     .accessibilityLabel("Keep note: \(note.text)")
                 Button("Edit") { editing = note }
-                    .buttonStyle(.glass)
+                    .glassButton()
                     .accessibilityLabel("Edit note: \(note.text)")
                 Button("Remove", role: .destructive) { change(.note("remove", shown: note)) }
-                    .buttonStyle(.borderless).foregroundStyle(Look.bad)
+                    .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.bad)
+                    .padding(.horizontal, 6)
                     .accessibilityLabel("Remove note: \(note.text)")
             }
             .disabled(changing || !model.chiefEnabled)
@@ -88,7 +90,7 @@ struct ChiefNotesGroup: View {
             }
             if notes.count > 1 {
                 Button("Keep all in \(name)") { shownNotes = notes; confirming = true }
-                    .buttonStyle(.glass).disabled(keeping || !model.chiefEnabled)
+                    .glassButton().disabled(keeping || !model.chiefEnabled)
             }
         }
         .confirmationDialog("Keep \(shownNotes.count) notes in \(name)?", isPresented: $confirming, titleVisibility: .visible) {
@@ -109,7 +111,7 @@ struct ChiefNotesGroup: View {
 
 struct ChiefBrainView: View {
     @Environment(BoardModel.self) private var model
-    var sample: ChiefBrain?
+    let sample: ChiefBrain?
     @State private var scope = "you"
     @State private var notes: [ChiefMemory] = []
     @State private var problem: String?
@@ -149,7 +151,7 @@ struct ChiefBrainView: View {
             } trailing: {
                 #if os(macOS)
                 Button("Add note", systemImage: "plus") { editor = Editor(scope: scope) }
-                    .buttonStyle(.glass).controlSize(.small).disabled(changing || loading || !model.chiefEnabled)
+                    .glassButton().controlSize(.small).disabled(changing || loading || !model.chiefEnabled)
                 #endif
             }
             .navigationTitle("What the Chief knows").toolbarTitleDisplayModeInline()
@@ -180,19 +182,29 @@ struct ChiefBrainView: View {
         }
     }
 
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
+
     private var scopePicker: some View {
         HStack(spacing: 12) {
             Text("About").font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink2)
             #if os(macOS)
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    scopePill("You", id: "you")
-                    scopePill("Lessons", id: "lessons")
-                    ForEach(model.board.projects) { project in scopePill(project.name, id: project.id, dot: project.name) }
-                }
-                .padding(.vertical, 2)
+            let pills = HStack(spacing: 8) {
+                scopePill("You", id: "you")
+                scopePill("Lessons", id: "lessons")
+                ForEach(model.board.projects.prefix(5)) { project in scopePill(project.name, id: project.id, dot: project.name) }
             }
-            .scrollIndicators(.hidden)
+            .padding(.vertical, 2)
+            #if DEBUG
+            if offscreen {
+                pills
+            } else {
+                ScrollView(.horizontal) { pills }.scrollIndicators(.hidden)
+            }
+            #else
+            ScrollView(.horizontal) { pills }.scrollIndicators(.hidden)
+            #endif
             #else
             Spacer()
             Picker("About", selection: $scope) {
@@ -224,7 +236,7 @@ struct ChiefBrainView: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(note.kind.capitalized).font(.system(.caption, design: .rounded, weight: .bold)).foregroundStyle(Look.brand)
                 if !note.from.isEmpty || !note.until.isEmpty {
-                    let parts = [note.from.isEmpty ? nil : plainNoteSource(note.from), note.until.isEmpty ? nil : "until \(note.until)"].compactMap(\.self)
+                    let parts = [note.from.isEmpty ? nil : plainNoteSource(note.from), note.until.isEmpty ? nil : "until \(plainDate(note.until))"].compactMap(\.self)
                     Text(verbatim: parts.joined(separator: ", ")).font(.caption).foregroundStyle(Look.ink3)
                 }
                 Spacer(minLength: 8)
@@ -243,12 +255,12 @@ struct ChiefBrainView: View {
     }
 
     private func noteActions(_ note: ChiefMemory) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             Button("Edit") { editor = Editor(note: note, scope: note.scope) }
-                .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.ink2)
+                .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink2)
                 .accessibilityLabel("Edit note: \(note.text)")
             Button("Remove", role: .destructive) { deleting = note }
-                .buttonStyle(.borderless).font(.subheadline).foregroundStyle(Look.bad)
+                .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.bad)
                 .accessibilityLabel("Remove note: \(note.text)")
         }
         .disabled(changing || !model.chiefEnabled)
