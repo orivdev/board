@@ -382,7 +382,6 @@ impl Hub {
             }).collect()
         };
         self.live.lock().unwrap().questions.retain(|at, _| asking.contains(at));
-        let mut complete = true;
         for at in asking {
             let (known, answers) = {
                 let live = self.live.lock().unwrap();
@@ -393,10 +392,11 @@ impl Hub {
             match found {
                 Ok(Some(question)) if live.answers == answers => { live.questions.insert(at, question); }
                 Ok(None) if live.answers == answers => { live.questions.remove(&at); }
-                _ => complete = false,
+                _ => {}
             }
         }
-        if complete { self.live.lock().unwrap().at = now_ms(); }
+        // Also after a failed read: one machine that is away must not hold up the whole picture.
+        self.live.lock().unwrap().at = now_ms();
     }
 
     fn read_machines(&self) {
@@ -1296,16 +1296,15 @@ mod tests {
         let at = ThreadRef { environment: "e".into(), thread: "t".into() };
         hub.live.lock().unwrap().threads.insert("e".into(), vec![json!({ "threadId": "t", "waitingForInput": true })]);
         let unavailable = || t3::Error::Other("Timed out".into());
-        hub.collect_questions(|_, _, _| Err(unavailable()));
-        assert_eq!(hub.live.lock().unwrap().at, 0);
-        hub.collect_questions(|_, action, _| {
+        hub.collect_questions(|_, _, _| {
             assert_eq!(hub.live.lock().unwrap().at, 0);
-            match action {
-                "list" => Ok(json!({ "requests": [{ "requestId": "r1" }] })),
-                _ => Ok(json!({ "questions": [{ "question": "Earlier" }] })),
-            }
+            Err(unavailable())
         });
         assert!(hub.live.lock().unwrap().at > 0);
+        hub.collect_questions(|_, action, _| match action {
+            "list" => Ok(json!({ "requests": [{ "requestId": "r1" }] })),
+            _ => Ok(json!({ "questions": [{ "question": "Earlier" }] })),
+        });
         let known = ("r1".into(), vec![json!({ "question": "Earlier" })]);
         hub.collect_questions(|_, _, _| Err(unavailable()));
         assert_eq!(hub.live.lock().unwrap().questions.get(&at), Some(&known));
