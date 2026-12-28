@@ -5,6 +5,9 @@ struct ChatScreen: View {
     @Environment(BoardModel.self) private var model
     var target: ChatTarget
     var title: String
+    #if DEBUG
+    var sample: ChatView?
+    #endif
 
     @State private var chat = ChatView()
     @State private var loaded = false
@@ -14,49 +17,106 @@ struct ChatScreen: View {
     @State private var agent: Agent?
     @State private var fresh = false
     @FocusState private var writing: Bool
+    @State private var availableWidth: CGFloat = 0
 
     private var isBoardChat: Bool { if case .board = target { true } else { false } }
     private var shownAgent: Agent { agent ?? Agent(instanceId: chat.agent, model: chat.model) }
+    private var promptText: String { target == .board("main") ? "Message all projects…" : "Message \(title)…" }
+
+    #if os(macOS)
+    private var horizontalPadding: CGFloat { availableWidth > 0 && availableWidth < 760 ? 24 : 40 }
+    private var contentMaxWidth: CGFloat { 880 }
+    #else
+    private var horizontalPadding: CGFloat { 18 }
+    private var contentMaxWidth: CGFloat { 760 }
+    #endif
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: OrivSpacing.large) {
-                if loaded, chat.messages.isEmpty, pending == nil { empty }
-                ForEach(chat.messages) { Bubble(mine: $0.mine, text: $0.text) }
-                if let pending { Bubble(mine: true, text: pending.text).opacity(0.6) }
-                if chat.working || pending != nil {
-                    HStack(spacing: OrivSpacing.small) { ProgressView().controlSize(.small); Text("\(agentName(shownAgent.instanceId)) is working…").font(.subheadline).foregroundStyle(Look.ink3) }
-                } else if !chat.problem.isEmpty {
-                    Text(chat.problem).font(.subheadline).foregroundStyle(Look.bad)
+        VStack(spacing: 0) {
+            #if os(macOS)
+            macHeader
+            #endif
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    if loaded, chat.messages.isEmpty, pending == nil { empty }
+                    ForEach(chat.messages) { message in
+                        Bubble(mine: message.mine, text: message.text, speaker: message.mine ? nil : agentName(shownAgent.instanceId))
+                    }
+                    if let pending { Bubble(mine: true, text: pending.text, speaker: nil).opacity(0.6) }
+                    if chat.working || pending != nil {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("\(agentName(shownAgent.instanceId)) is writing…").font(.subheadline).foregroundStyle(Look.ink3)
+                        }
+                    } else if !chat.problem.isEmpty {
+                        Text(chat.problem).font(.subheadline).foregroundStyle(Look.bad)
+                    }
                 }
+                .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                .padding(.horizontal, horizontalPadding)
+                #if os(macOS)
+                .padding(.top, 10).padding(.bottom, 24)
+                #else
+                .padding(.top, 12).padding(.bottom, 24)
+                #endif
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: 760, alignment: .leading).padding(OrivSpacing.larger).frame(maxWidth: .infinity)
+            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.top, for: .alignment)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollEdgeEffectStyle(.soft, for: .all)
         }
-        .defaultScrollAnchor(.bottom)
-        .defaultScrollAnchor(.top, for: .alignment)
-        .scrollDismissesKeyboard(.interactively)
-        .background { Backdrop() }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+        .background(Look.canvas.ignoresSafeArea())
         .safeAreaBar(edge: .bottom) { composer }
-        .scrollEdgeEffectStyle(.soft, for: .all)
         .navigationTitle(title).toolbarTitleDisplayModeInline()
         #if os(iOS)
         .navigationSubtitle(isBoardChat ? "\(agentName(shownAgent.instanceId)) answers" : "")
-        #endif
         .toolbar { if isBoardChat { ToolbarItem(placement: .primaryAction) { agentMenu } } }
-        .task(id: target) { await follow() }
+        #endif
+        .task(id: target) {
+            #if DEBUG
+            if let sample {
+                chat = sample
+                loaded = true
+                return
+            }
+            #endif
+            await follow()
+        }
     }
+
+    #if os(macOS)
+    private var macHeader: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Text(title).font(Look.title).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            if isBoardChat {
+                HStack(spacing: 8) {
+                    agentMenu.buttonStyle(.glass)
+                    Button("Start over") { fresh = true; chat.messages = []; writing = true }.buttonStyle(.glass)
+                }
+            }
+        }
+        .frame(maxWidth: contentMaxWidth, alignment: .leading)
+        .padding(.horizontal, horizontalPadding).padding(.top, 28).padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+    }
+    #endif
 
     private var empty: some View {
         VStack(alignment: .leading, spacing: OrivSpacing.medium) {
-            Text(target == .board("main") ? "Ask about any project, or tell one what to do." : "Ask about this project, or tell it what to do.").font(Look.title).foregroundStyle(Look.ink)
+            Text(target == .board("main") ? "Ask about any project, or tell one what to do." : "Ask about this project, or tell it what to do.")
+                .font(Look.heading).foregroundStyle(Look.ink)
             if isBoardChat {
-                Text("Your message goes to an agent in T3 Code. It reads the real sessions first, passes work on to the right one, and asks you before anything that's hard to undo.").font(.body).foregroundStyle(Look.ink2)
+                Text("Your message goes to an agent in T3 Code. It reads the real sessions first, passes work on to the right one, and asks you before anything that's hard to undo.")
+                    .font(.body).foregroundStyle(Look.ink2).frame(maxWidth: 640, alignment: .leading)
                 ForEach(target == .board("main") ? ["What needs me today?", "What is blocked, and on what?", "What finished since yesterday?"] : ["Where does this stand?", "What should happen next?"], id: \.self) { idea in
                     Button(idea) { draft = idea; writing = true }.buttonStyle(.glass)
                 }
             }
         }
-        .padding(.top, OrivSpacing.xl)
+        .padding(.top, OrivSpacing.large)
     }
 
     private var agentMenu: some View {
@@ -67,14 +127,20 @@ struct ChatScreen: View {
                         ForEach(choice.models) { item in
                             Button {
                                 agent = Agent(instanceId: choice.instanceId, model: item.id)
-                            } label: { if shownAgent.model == item.id { Label(item.name, systemImage: "checkmark") } else { Text(item.name) } }
+                            } label: {
+                                if shownAgent.model == item.id { Label(item.name, systemImage: "checkmark") } else { Text(item.name) }
+                            }
                         }
                     }
                 }
             }
             Button("Start over", systemImage: "square.and.pencil") { fresh = true; chat.messages = []; writing = true }
         } label: {
+            #if os(macOS)
+            Label("\(agentName(shownAgent.instanceId)) answers", systemImage: "sparkles").labelStyle(.titleAndIcon)
+            #else
             Label(agentName(shownAgent.instanceId), systemImage: "sparkles").labelStyle(.titleAndIcon)
+            #endif
         }
     }
 
@@ -85,8 +151,9 @@ struct ChatScreen: View {
                 Text("\(agentName(agent.instanceId)) answers from your next message on, in this same chat.").font(.subheadline).foregroundStyle(Look.ink3)
             }
             if fresh { Text("Your next message starts this chat over. The old one goes to T3 Code's archive.").font(.subheadline).foregroundStyle(Look.ink3) }
-            HStack(alignment: .bottom, spacing: OrivSpacing.small) {
-                TextField("Message", text: $draft, axis: .vertical).textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(.body)
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("Message", text: $draft, prompt: Text(promptText), axis: .vertical)
+                    .textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(.body)
                     #if os(macOS)
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
@@ -94,14 +161,17 @@ struct ChatScreen: View {
                         return .handled
                     }
                     #endif
-                    .padding(.vertical, OrivSpacing.xs)
-                Button("Send", systemImage: "arrow.up.circle.fill", action: send).labelStyle(.iconOnly).font(.title).buttonStyle(.plain)
-                    .foregroundStyle(canSend ? Look.brand : Look.ink3.opacity(0.5)).disabled(!canSend)
+                    .padding(.vertical, 6)
+                Button("Send", systemImage: "arrow.up.circle.fill", action: send)
+                    .labelStyle(.iconOnly).font(.title2).buttonStyle(.plain)
+                    .foregroundStyle(canSend ? Look.brandFill : Look.ink3.opacity(0.45)).disabled(!canSend)
             }
-            .padding(.horizontal, OrivSpacing.medium).padding(.vertical, OrivSpacing.small)
-            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .glassEffect(.regular.interactive(), in: .capsule)
         }
-        .frame(maxWidth: 760).padding(.horizontal, OrivSpacing.large).padding(.vertical, OrivSpacing.small).frame(maxWidth: .infinity)
+        .frame(maxWidth: contentMaxWidth)
+        .padding(.horizontal, horizontalPadding).padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
     }
 
     private var canSend: Bool { pending == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -109,7 +179,6 @@ struct ChatScreen: View {
     private func send() {
         guard canSend else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Trying again after a failure reuses the id, so the message is never sent twice.
         let request = UUID().uuidString
         pending = (request, text, chat.messages.count)
         draft = ""
@@ -153,16 +222,25 @@ struct ChatScreen: View {
 struct Bubble: View {
     var mine: Bool
     var text: String
+    var speaker: String?
 
     var body: some View {
         HStack(spacing: 0) {
             if mine { Spacer(minLength: 48) }
-            VStack(alignment: .leading, spacing: OrivSpacing.small) {
-                ForEach(Array(Block.split(text).enumerated()), id: \.offset) { $0.element }
+            VStack(alignment: .leading, spacing: 8) {
+                if !mine, let speaker, !speaker.isEmpty {
+                    Label(speaker, systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Look.brand)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(Block.split(text).enumerated()), id: \.offset) { $0.element }
+                }
+                .foregroundStyle(mine ? .white : Look.ink)
+                .padding(.horizontal, mine ? 16 : 0).padding(.vertical, mine ? 11 : 0)
+                .background(mine ? AnyShapeStyle(Look.brandFill) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 20))
             }
-            .foregroundStyle(mine ? .white : Look.ink)
-            .padding(.horizontal, mine ? 15 : 0).padding(.vertical, mine ? 10 : 0)
-            .background(mine ? AnyShapeStyle(Look.brandFill.gradient) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 21))
+            .frame(maxWidth: mine ? 520 : 660, alignment: mine ? .trailing : .leading)
             if !mine { Spacer(minLength: 0) }
         }
         .textSelection(.enabled)
@@ -178,19 +256,22 @@ struct Block: View {
 
     var body: some View {
         switch kind {
-        case .text: Text(rich).font(.body)
+        case .text: Text(rich).font(.body).fixedSize(horizontal: false, vertical: true)
         case .heading: Text(rich).font(.headline).padding(.top, OrivSpacing.xs)
         case .item(let mark):
-            HStack(alignment: .firstTextBaseline, spacing: OrivSpacing.small) { Text(mark).foregroundStyle(Look.ink3).monospacedDigit(); Text(rich) }.font(.body)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(mark).foregroundStyle(Look.ink3).monospacedDigit()
+                Text(rich).fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.body)
         case .code:
-            ScrollView(.horizontal) { Text(text).font(.subheadline.monospaced()).padding(OrivSpacing.medium) }
-                .background(Look.subtle, in: .rect(cornerRadius: Look.inner))
+            ScrollView(.horizontal) { Text(text).font(.subheadline.monospaced()).padding(12) }
+                .background(Look.band, in: .rect(cornerRadius: Look.innerRadius))
         }
     }
 
     private var rich: AttributedString {
         var out = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
-        // Only web links and T3 Code's own thread links may be opened from a message.
         for run in out.runs where run.link != nil && run.link?.scheme != "https" { out[run.range].link = nil }
         return out
     }

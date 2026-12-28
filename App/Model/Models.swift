@@ -232,7 +232,7 @@ struct Agent: Codable, Hashable, Sendable {
     var model: String
 }
 
-struct BoardSettings: Codable, Sendable {
+struct BoardSettings: Codable, Equatable, Sendable {
     var chatAgent: Agent?
     var summaryAgent = "claude"
     var autoSummaries = false

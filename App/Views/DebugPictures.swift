@@ -104,7 +104,7 @@ import SwiftUI
             ("chief-settings-credits", AnyView(NavigationStack {
                 ChiefSettingsView(sample: ChiefPictures.settings)
             }.environment(credits)), NSSize(width: 800, height: 1300), .light),
-            ("chief-decisions", AnyView(Screen(title: "Suggestions") { Panel {
+            ("chief-decisions", AnyView(Screen(title: "Suggestions") { OpenList {
                 ForEach(ready.board.chief?.suggestions ?? []) { suggestion in ChiefSuggestionRow(suggestion: suggestion) { _ in } }
             } }.environment(ready)), NSSize(width: 620, height: 820), .dark),
             ("chief-answers", AnyView(Screen(title: "Chief of staff") {
