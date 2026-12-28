@@ -46,6 +46,15 @@ struct Need: Codable, Identifiable, Sendable {
     var thread: ThreadRef?
     var questions: [Question]
     var request: String
+
+    /// One single-select question with two short options and no descriptions: eligible for one-tap Undo send.
+    var quickQuestion: (question: Question, options: [Question.Option])? {
+        guard kind == "question", questions.count == 1, let question = questions.first,
+              question.multiSelect != true, let options = question.options, options.count == 2,
+              options.allSatisfy({ $0.label.count <= 18 && ($0.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        else { return nil }
+        return (question, options)
+    }
 }
 
 struct Question: Codable, Identifiable, Sendable {

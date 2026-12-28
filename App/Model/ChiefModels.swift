@@ -55,7 +55,7 @@ struct ChiefSnapshot: Decodable, Sendable {
     var revisionProtocol: Int
 
     var waiting: Int { suggestions.count { $0.status == "waiting" } + notesToCheck.count }
-    var payer: String { whoPays == "key" ? "Your Claude API credits" : "Your Claude plan" }
+    var payer: String { whoPays == "key" ? "Your Claude API key" : "Your Claude plan" }
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)

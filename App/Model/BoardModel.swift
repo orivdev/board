@@ -12,6 +12,17 @@ private let log = Logger(subsystem: "dev.oriv.board", category: "connection")
 final class BoardModel {
     enum Phase { case unpaired, connecting, ready }
 
+    struct PendingAnswer: Equatable, Sendable {
+        let needId: String
+        let request: String
+        let questionId: String
+        let label: String
+        let value: String
+        let started: Date
+        let deadline: Date
+        var sending = false
+    }
+
     private(set) var phase: Phase = .connecting
     private(set) var board = Snapshot() { didSet { Look.share(board.projects.map(\.name)) } }
     /// What went wrong last, in words; nil when the Board answers.
@@ -19,7 +30,13 @@ final class BoardModel {
     private(set) var link: (any BoardLink)?
     var notice: String?
     private(set) var chiefPending: ChiefPending?
+    private(set) var pendingAnswers: [String: PendingAnswer] = [:]
+    private(set) var answerProblems: [String: String] = [:]
     var chiefEnabled: Bool { board.chief?.on == true }
+    @ObservationIgnored private var answerTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var answerDelay: Duration = .seconds(5)
+    @ObservationIgnored var wait: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    @ObservationIgnored var now: () -> Date = { .now }
     @ObservationIgnored private var storageDirectory = URL.applicationSupportDirectory
     @ObservationIgnored private var fixtureAddress: String?
     private var chiefRequests: ChiefRequests {
@@ -53,9 +70,10 @@ final class BoardModel {
     }
 
     #if DEBUG && os(macOS)
-    init(picture: Snapshot, problem: String? = nil) {
+    init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil) {
         board = picture
         self.problem = problem
+        if let pendingAnswer { pendingAnswers[pendingAnswer.needId] = pendingAnswer }
         phase = .ready
         Look.share(board.projects.map(\.name))
     }
@@ -65,6 +83,13 @@ final class BoardModel {
         link = testLink
         fixtureAddress = address
         storageDirectory = storage
+    }
+    #endif
+
+    #if DEBUG
+    func setSampleBoard(_ snapshot: Snapshot) {
+        board = snapshot
+        reconcilePendingAnswers()
     }
     #endif
 
@@ -164,6 +189,10 @@ final class BoardModel {
         try? FileManager.default.removeItem(at: cache)
         link = nil
         chiefPending = nil
+        for task in answerTasks.values { task.cancel() }
+        answerTasks.removeAll()
+        pendingAnswers.removeAll()
+        answerProblems.removeAll()
         startRelay()
         board = Snapshot()
         phase = .unpaired
@@ -195,6 +224,7 @@ final class BoardModel {
         do {
             let data = try await link.call("GET", "/v1/snapshot", body: nil)
             board = try JSONDecoder().decode(Snapshot.self, from: data)
+            reconcilePendingAnswers()
             if !chiefEnabled || board.chief?.omittedCount == 0 { chiefPending = nil }
             problem = board.problem.isEmpty ? nil : board.problem
             phase = .ready
@@ -418,6 +448,74 @@ final class BoardModel {
         struct Body: Encodable { var environment: String, thread: String, request: String, answers: [String: Answer] }
         guard let at = need.thread else { return }
         try await send("POST", "/v1/answer", Body(environment: at.environment, thread: at.thread, request: need.request, answers: answers))
+    }
+
+    func queueQuickAnswer(_ need: Need, option: Question.Option) {
+        guard let quick = need.quickQuestion, need.thread != nil, pendingAnswers[need.id] == nil else { return }
+        answerProblems.removeValue(forKey: need.id)
+        let started = now()
+        let pending = PendingAnswer(
+            needId: need.id, request: need.request, questionId: quick.question.id,
+            label: option.label, value: option.value ?? option.label,
+            started: started, deadline: started.addingTimeInterval(5)
+        )
+        pendingAnswers[need.id] = pending
+        answerTasks[need.id] = Task { [weak self] in
+            await self?.waitThenSendQuickAnswer(needId: need.id, expectedRequest: need.request)
+        }
+    }
+
+    func undoQuickAnswer(_ needId: String) {
+        guard let pending = pendingAnswers[needId], !pending.sending else { return }
+        answerTasks.removeValue(forKey: needId)?.cancel()
+        pendingAnswers.removeValue(forKey: needId)
+    }
+
+    func flushPendingAnswersForBackground() async {
+        let queued = pendingAnswers.values.filter { !$0.sending }
+        for item in queued {
+            answerTasks.removeValue(forKey: item.needId)?.cancel()
+            await dispatchQuickAnswer(needId: item.needId, expectedRequest: item.request)
+        }
+    }
+
+    private func waitThenSendQuickAnswer(needId: String, expectedRequest: String) async {
+        do { try await wait(answerDelay) } catch { return }
+        guard !Task.isCancelled else { return }
+        await dispatchQuickAnswer(needId: needId, expectedRequest: expectedRequest)
+    }
+
+    private func dispatchQuickAnswer(needId: String, expectedRequest: String) async {
+        guard var pending = pendingAnswers[needId], pending.request == expectedRequest, !pending.sending else { return }
+        answerTasks.removeValue(forKey: needId)
+        guard let current = board.needs.first(where: { $0.id == needId }), current.request == pending.request else {
+            pendingAnswers.removeValue(forKey: needId)
+            answerProblems[needId] = "This question changed. Nothing was sent."
+            return
+        }
+        pending.sending = true
+        pendingAnswers[needId] = pending
+        do {
+            try await answer(current, [pending.questionId: .one(pending.value)])
+            pendingAnswers.removeValue(forKey: needId)
+            answerProblems.removeValue(forKey: needId)
+            board.needs.removeAll { $0.id == needId && $0.request == pending.request }
+            await refresh()
+        } catch {
+            pendingAnswers.removeValue(forKey: needId)
+            answerProblems[needId] = error.localizedDescription
+        }
+    }
+
+    private func reconcilePendingAnswers() {
+        for (id, pending) in pendingAnswers where !pending.sending {
+            let current = board.needs.first { $0.id == id }
+            if current?.request != pending.request {
+                answerTasks.removeValue(forKey: id)?.cancel()
+                pendingAnswers.removeValue(forKey: id)
+                answerProblems[id] = "This question changed. Nothing was sent."
+            }
+        }
     }
 
     /// Changes a task here at once, then on the Board.

@@ -52,6 +52,8 @@ struct OrivBoardApp: App {
     @State private var model = BoardModel()
     #if os(macOS)
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+    #else
+    @Environment(\.scenePhase) private var phase
     #endif
 
     var body: some Scene {
@@ -62,10 +64,39 @@ struct OrivBoardApp: App {
         .defaultSize(width: 1120, height: 780)
         .commands { BoardCommands(model: model) }
         #else
-        WindowGroup { AppLock { RootView() }.environment(model) }
+        WindowGroup {
+            AppLock { RootView() }.environment(model)
+                .onChange(of: phase) { _, now in
+                    guard now == .background, !model.pendingAnswers.isEmpty else { return }
+                    let guardTask = BackgroundTaskGuard()
+                    guardTask.begin()
+                    Task {
+                        await model.flushPendingAnswersForBackground()
+                        guardTask.end()
+                    }
+                }
+        }
         #endif
     }
 }
+
+#if os(iOS)
+@MainActor private final class BackgroundTaskGuard {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    func begin() {
+        id = UIApplication.shared.beginBackgroundTask(withName: "SendPendingAnswers") { [weak self] in
+            Task { @MainActor in self?.end() }
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+#endif
 
 #if os(macOS)
 /// Keeps passing messages on when the window is closed, and listens for iCloud's nudges.
