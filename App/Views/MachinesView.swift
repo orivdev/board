@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MachinesView: View {
     @Environment(BoardModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var dynamicType
 
     var body: some View {
         let attention = model.board.machines.filter { ["low", "away"].contains($0.state) }
@@ -15,7 +16,7 @@ struct MachinesView: View {
         let count = model.board.machines.count
         let lede = model.board.hub.isEmpty ? nil : "The Board runs on \(model.board.hub). \(count) \(count == 1 ? "machine" : "machines") connected."
 
-        Screen(title: title, lede: lede) {
+        Screen(title: title, lede: lede, barTitle: "Machines") {
             ProblemBar()
             ForEach(attention) { attentionCard($0) }
             SplitColumns {
@@ -23,7 +24,7 @@ struct MachinesView: View {
                     OpenSection(attention.isEmpty ? "Machines" : "Other machines") {
                         OpenList { ForEach(other) { quietRow($0) } }
                     } trailing: {
-                        Text("\(other.count) fine").font(.subheadline).foregroundStyle(Look.ink3).monospacedDigit()
+                        Text("\(other.count) fine").font(Look.small).foregroundStyle(Look.ink3).monospacedDigit()
                     }
                 }
             } right: {
@@ -33,14 +34,11 @@ struct MachinesView: View {
                             if !layer.jobs.isEmpty || !layer.outside.isEmpty { LayerJobs(layer: layer) }
                             LayerToday(layer: layer)
                         }
-                    } trailing: {
-                        Text("Taking turns").font(.subheadline).foregroundStyle(Look.ink3)
-                    }
+                    } trailing: { Text("Taking turns").font(Look.small).foregroundStyle(Look.ink3) }
                 }
             }
         }
         .refreshable { await model.refresh() }
-        .navigationTitle("Machines").toolbarTitleDisplayModeInline()
     }
 
     private func attentionCard(_ m: Machine) -> some View {
@@ -50,30 +48,23 @@ struct MachinesView: View {
                     Text(m.name).font(Look.name).foregroundStyle(Look.ink)
                     statusTag(m.state)
                     Spacer(minLength: 8)
-                    if m.state != "away" {
-                        Text(specLine(m)).font(.subheadline).foregroundStyle(Look.ink3)
-                    }
+                    if m.state != "away" { Text(specLine(m)).font(Look.secondary).foregroundStyle(Look.ink3) }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(m.name).font(Look.name).foregroundStyle(Look.ink)
+                        Spacer()
                         statusTag(m.state)
                     }
-                    if m.state != "away" {
-                        Text(specLine(m)).font(.subheadline).foregroundStyle(Look.ink3)
-                    }
+                    if m.state != "away" { Text(specLine(m)).font(Look.secondary).foregroundStyle(Look.ink3) }
                 }
             }
             if m.state != "away" {
-                #if os(macOS)
-                HStack(alignment: .top, spacing: 24) {
-                    meters(m).frame(maxWidth: .infinity, alignment: .leading)
+                if dynamicType.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 12) { meters(m) }
+                } else {
+                    HStack(alignment: .top, spacing: 18) { meters(m).frame(maxWidth: .infinity, alignment: .leading) }
                 }
-                #else
-                VStack(alignment: .leading, spacing: 12) {
-                    meters(m)
-                }
-                #endif
             }
         }
         .focusCard(padding: 20)
@@ -87,13 +78,13 @@ struct MachinesView: View {
                 statusTag(m.state)
             }
             if m.state != "away" {
-                Text(specLine(m)).font(.subheadline).foregroundStyle(Look.ink3)
+                Text(specLine(m)).font(Look.secondary).foregroundStyle(Look.ink3)
                 HStack(spacing: 14) {
                     Text("CPU \(Int(m.cpu))%")
                     Text("Memory \(memorySummary(m))")
                     Text("\(Int(m.diskFreeGb)) GB free")
                 }
-                .font(.caption).foregroundStyle(Look.ink2).monospacedDigit()
+                .font(Look.small).foregroundStyle(Look.ink2).monospacedDigit()
             }
         }
         .accessibilityElement(children: .combine)
@@ -108,7 +99,11 @@ struct MachinesView: View {
         guard m.memoryTotalGb > 0 else { return "\(Int(m.memoryFreeGb)) GB free" }
         let used = Int(((m.memoryTotalGb - m.memoryFreeGb) / 1.073741824).rounded())
         let total = Int((m.memoryTotalGb / 1.073741824).rounded())
+        #if os(iOS)
+        return "\(used) / \(total) GB"
+        #else
         return "\(used) of \(total) GB"
+        #endif
     }
 
     private func statusTag(_ state: String) -> Tag {
@@ -123,27 +118,19 @@ struct MachinesView: View {
     @ViewBuilder private func meters(_ m: Machine) -> some View {
         Meter(name: "Processor", value: "\(Int(m.cpu))%", part: m.cpu / 100)
         Meter(name: "Memory", value: memorySummary(m), part: m.memoryTotalGb > 0 ? 1 - m.memoryFreeGb / m.memoryTotalGb : 0)
-        Meter(
-            name: "Storage",
-            value: "\(Int(m.diskFreeGb)) GB free",
-            part: m.state == "low" ? 0.94 : 0.4,
-            warn: m.state == "low"
-        )
+        Meter(name: "Storage", value: "\(Int(m.diskFreeGb)) GB free", part: m.state == "low" ? 0.94 : 0.4, warn: m.state == "low")
     }
 }
 
 struct Meter: View {
-    var name: String
-    var value: String
-    var part: Double
-    var warn = false
+    var name: String; var value: String; var part: Double; var warn = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(name).font(.caption).foregroundStyle(Look.ink3)
-            Text(value).font(.subheadline.weight(.semibold))
+            Text(name).font(Look.small).foregroundStyle(Look.ink3)
+            Text(value).font(Look.body.weight(.semibold))
                 .foregroundStyle(warn ? Look.warn : Look.ink)
-                .monospacedDigit().lineLimit(1)
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
             Bar(part: part, color: (warn || part > 0.9) ? Look.warn : Look.brandFill)
         }
         .accessibilityElement(children: .combine)
@@ -152,14 +139,13 @@ struct Meter: View {
 
 struct LayerJobs: View {
     @Environment(BoardModel.self) private var model
-    var layer: Layer
-    var only: Project?
+    var layer: Layer; var only: Project?
 
     var body: some View {
         let jobs = layer.jobs.filter { job in only.map { belongs(job.project, to: $0) } ?? true }
         OpenList {
             ForEach(Array(jobs.enumerated()), id: \.offset) { _, job in
-                let projectName = name(job.project)
+                let projectName = model.board.projects.first { belongs(job.project, to: $0) }?.name ?? job.project
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         ProjectDot(name: projectName, size: 8)
@@ -172,13 +158,9 @@ struct LayerJobs: View {
             }
             if only == nil, !layer.outside.isEmpty {
                 Text("Also running, without asking for a turn: \(layer.outside.joined(separator: ", ")).")
-                    .font(.subheadline).foregroundStyle(Look.ink3)
+                    .font(Look.secondary).foregroundStyle(Look.ink3)
             }
         }
-    }
-
-    private func name(_ folder: String) -> String {
-        model.board.projects.first { belongs(folder, to: $0) }?.name ?? folder
     }
 }
 
@@ -189,18 +171,12 @@ struct LayerToday: View {
     var body: some View {
         let day = layer.today
         VStack(alignment: .leading, spacing: 4) {
-            let lead = day.jobs == 0
-                ? "No heavy jobs today."
-                : "\(day.jobs) heavy \(day.jobs == 1 ? "job" : "jobs") today, \(day.waited == 0 ? "none" : "\(day.waited)") had to wait."
+            let lead = day.jobs == 0 ? "No heavy jobs today." : "\(day.jobs) heavy \(day.jobs == 1 ? "job" : "jobs") today, \(day.waited == 0 ? "none" : "\(day.waited)") had to wait."
             let extra = day.waited > 0 ? " Longest wait: \(day.longestWaitMs.span), for \(day.longestWait)." : ""
-            Text("\(Text(lead).font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink))\(Text(extra).font(.subheadline).foregroundStyle(Look.ink2))")
+            Text("\(Text(lead).font(Look.body.weight(.semibold)).foregroundStyle(Look.ink))\(Text(extra).font(Look.secondary).foregroundStyle(Look.ink2))")
                 .fixedSize(horizontal: false, vertical: true)
-            if layer.jobs.isEmpty {
-                Text("None is running or waiting right now.").font(.subheadline).foregroundStyle(Look.ink3)
-            }
-            if layer.coresUsable < layer.cores {
-                Text("macOS is allowing only \(layer.coresUsable) of \(layer.cores) cores right now.").font(.subheadline).foregroundStyle(Look.warn)
-            }
+            if layer.jobs.isEmpty { Text("None is running or waiting right now.").font(Look.secondary).foregroundStyle(Look.ink3) }
+            if layer.coresUsable < layer.cores { Text("macOS is allowing only \(layer.coresUsable) of \(layer.cores) cores right now.").font(Look.secondary).foregroundStyle(Look.warn) }
             if !day.byProject.isEmpty {
                 OpenList(rowPadding: 8) {
                     ForEach(day.byProject.prefix(6)) { share in
@@ -210,7 +186,7 @@ struct LayerToday: View {
                             Text("\(share.jobs) \(share.jobs == 1 ? "job" : "jobs"), ran \(share.ranMs.span)\(share.waitedMs >= 5000 ? ", waited \(share.waitedMs.span)" : "")")
                                 .foregroundStyle(Look.ink3).monospacedDigit()
                         }
-                        .font(.subheadline).accessibilityElement(children: .combine)
+                        .font(Look.secondary).accessibilityElement(children: .combine)
                     }
                 }
                 .padding(.top, 4)

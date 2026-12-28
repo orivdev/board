@@ -18,6 +18,29 @@ import XCTest
         add(picture)
     }
 
+    private func scrollDown() {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        usleep(450_000)
+    }
+
+    private func keepScroll(_ name: String, swipes: Int = 2) {
+        keep(name)
+        for idx in 1...swipes {
+            scrollDown()
+            keep("\(name)-s\(idx)")
+        }
+    }
+
+    private func launchSample(_ state: String, appearance: XCUIDevice.Appearance = .light) {
+        XCUIDevice.shared.appearance = appearance
+        app = XCUIApplication()
+        app.launchArguments = ["-lock", "NO", "-sample", state]
+        app.launch()
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 20))
+    }
+
     func testConnectScreen() throws {
         XCUIDevice.shared.appearance = .light
         app.launchArguments += ["-address", ""]
@@ -28,14 +51,12 @@ import XCTest
     }
 
     func testSampleScreens() throws {
-        XCUIDevice.shared.appearance = .light
-        app.launchArguments += ["-sample", "normal"]
-        app.launch()
-        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 20))
+        launchSample("normal", appearance: .light)
         XCTAssertTrue(app.staticTexts["Two things need you"].waitForExistence(timeout: 10))
-        keep("today-phone-light")
+        keepScroll("today-phone-light", swipes: 2)
 
-        // Verify one-tap quick answer starts 5-second Undo and Undo restores the buttons.
+        // Scroll back up and verify one-tap Publish -> Undo -> Publish
+        app.swipeDown(); app.swipeDown()
         let publish = app.buttons["Publish"].firstMatch
         XCTAssertTrue(publish.waitForExistence(timeout: 5))
         publish.tap()
@@ -44,15 +65,28 @@ import XCTest
         undo.tap()
         XCTAssertTrue(publish.waitForExistence(timeout: 5))
 
-        // Chief tab & subpages
+        // Chief tab, Chief settings, What the Chief knows
         app.tabBars.buttons["Chief"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Chief of staff"].waitForExistence(timeout: 10))
-        keep("chief-phone-light")
+        keepScroll("chief-phone-light", swipes: 3)
+
+        app.buttons["Chief settings"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Chief settings"].waitForExistence(timeout: 10))
+        keepScroll("chief-settings-phone-light", swipes: 2)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        app.swipeUp()
+        let knows = app.buttons["What the Chief knows"].firstMatch
+        if !knows.waitForExistence(timeout: 3) { app.swipeUp() }
+        knows.tap()
+        XCTAssertTrue(app.staticTexts["What the Chief knows"].waitForExistence(timeout: 10))
+        keepScroll("chief-knows-phone-light", swipes: 1)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // Tasks tab
         app.tabBars.buttons["Tasks"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Waiting for you"].waitForExistence(timeout: 10))
-        keep("tasks-phone-light")
+        keepScroll("tasks-phone-light", swipes: 4)
 
         // Chat tab
         app.tabBars.buttons["Chat"].firstMatch.tap()
@@ -66,42 +100,51 @@ import XCTest
         // Projects tab -> Library, Machines, Project detail, New project
         app.tabBars.buttons["Projects"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["12 projects"].waitForExistence(timeout: 10))
-        keep("projects-phone-light")
+        keepScroll("projects-phone-light", swipes: 2)
+        app.swipeDown(); app.swipeDown()
 
         app.buttons["Library"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Library"].waitForExistence(timeout: 10))
-        keep("library-phone-light")
+        keepScroll("library-phone-light", swipes: 2)
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         let machines = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Machines'")).firstMatch
         XCTAssertTrue(machines.waitForExistence(timeout: 10))
         machines.tap()
         XCTAssertTrue(app.staticTexts["Studio Mac is low on storage"].waitForExistence(timeout: 10))
-        keep("machines-phone-light")
+        keepScroll("machines-phone-light", swipes: 1)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        app.buttons.matching(NSPredicate(format: "label CONTAINS 'Catalog'")).firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Catalog"].waitForExistence(timeout: 10))
+        keepScroll("project-phone-light", swipes: 3)
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         app.buttons["New project"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["New project"].waitForExistence(timeout: 10))
-        keep("new-project-phone-light")
+        keepScroll("new-project-phone-light", swipes: 1)
         app.buttons["Cancel"].firstMatch.tap()
 
-        // Settings sheet from Today
+        // Settings modal sheet from Today
         app.tabBars.buttons["Today"].firstMatch.tap()
         app.buttons["Settings"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 10))
-        keep("settings-phone-light")
+        keepScroll("settings-phone-light", swipes: 1)
         app.buttons["Done"].firstMatch.tap()
 
-        // Dark mode verification on Today, Chief, Tasks, Machines
+        // Dark mode pass (Today, Chief, Tasks, Chat, Project, Machines)
         XCUIDevice.shared.appearance = .dark
         XCTAssertTrue(app.staticTexts["Two things need you"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.alerts.firstMatch.exists)
         keep("today-phone-dark")
 
         app.tabBars.buttons["Chief"].firstMatch.tap()
+        app.swipeDown(); app.swipeDown()
         XCTAssertTrue(app.staticTexts["Chief of staff"].waitForExistence(timeout: 10))
         keep("chief-phone-dark")
 
         app.tabBars.buttons["Tasks"].firstMatch.tap()
+        app.swipeDown(); app.swipeDown()
         XCTAssertTrue(app.staticTexts["Waiting for you"].waitForExistence(timeout: 10))
         keep("tasks-phone-dark")
 
@@ -112,18 +155,66 @@ import XCTest
                 || app.buttons["Send"].firstMatch.exists
         )
         keep("chat-phone-dark")
+
+        app.tabBars.buttons["Projects"].firstMatch.tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS 'Catalog'")).firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Catalog"].waitForExistence(timeout: 10))
+        keep("project-phone-dark")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        machines.tap()
+        XCTAssertTrue(app.staticTexts["Studio Mac is low on storage"].waitForExistence(timeout: 10))
+        keep("machines-phone-dark")
     }
 
-    func testSampleAnswers() throws {
-        XCUIDevice.shared.appearance = .light
-        app.launchArguments += ["-sample", "answers"]
-        app.launch()
-        XCTAssertTrue(app.staticTexts["Five things need you"].waitForExistence(timeout: 20))
+    func testSampleStates() throws {
+        // Busy Today
+        launchSample("busy", appearance: .light)
+        XCTAssertTrue(app.staticTexts["Eight things need you"].waitForExistence(timeout: 10))
+        keepScroll("today-busy-phone-light", swipes: 4)
+
+        // Clear Today (Chief off)
+        launchSample("clear", appearance: .light)
+        XCTAssertTrue(app.staticTexts["Nothing needs you"].waitForExistence(timeout: 10))
+        keepScroll("today-clear-phone-light", swipes: 2)
+
+        // Chief off
+        app.tabBars.buttons["Chief"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["A morning brief and suggested next steps"].waitForExistence(timeout: 10))
+        keep("chief-off-phone-light")
+
+        // Chief problem
+        launchSample("chiefProblem", appearance: .light)
+        app.tabBars.buttons["Chief"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Nothing waiting for you."].waitForExistence(timeout: 10))
+        keepScroll("chief-problem-phone-light", swipes: 1)
+
+        // Today answers (light + expanded full + dark)
+        launchSample("answers", appearance: .light)
+        XCTAssertTrue(app.staticTexts["Five things need you"].waitForExistence(timeout: 10))
+        let keep30 = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Keep the last 30 days'")).firstMatch
+        if keep30.waitForExistence(timeout: 5) { keep30.tap() }
+        if app.buttons["Undo"].waitForExistence(timeout: 5) {
+            app.buttons["Undo"].firstMatch.tap()
+        }
+        // Expand Show all 5 while Catalog is paused, then return to top and trigger Sending: Publish
+        scrollDown()
+        let showAll = app.buttons["Show all 5"].firstMatch
+        if showAll.waitForExistence(timeout: 5) { showAll.tap() }
+        app.swipeDown(); app.swipeDown()
+        if app.buttons["Publish"].waitForExistence(timeout: 5) { app.buttons["Publish"].firstMatch.tap() }
         XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
         keep("today-answers-phone-light")
+        keepScroll("today-answers-phone-light-exp", swipes: 6)
 
-        XCUIDevice.shared.appearance = .dark
-        XCTAssertTrue(app.staticTexts["Five things need you"].waitForExistence(timeout: 5))
+        launchSample("answers", appearance: .dark)
+        XCTAssertTrue(app.staticTexts["Five things need you"].waitForExistence(timeout: 10))
+        if keep30.waitForExistence(timeout: 5) { keep30.tap() }
+        if app.buttons["Undo"].waitForExistence(timeout: 5) {
+            app.buttons["Undo"].firstMatch.tap()
+            if app.buttons["Publish"].waitForExistence(timeout: 3) { app.buttons["Publish"].firstMatch.tap() }
+        }
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
         keep("today-answers-phone-dark")
     }
 

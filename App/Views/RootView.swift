@@ -44,7 +44,7 @@ enum Spot: Hashable {
         case .chief, .chiefSettings, .chiefBrain, .chiefHistory: "list.bullet.rectangle"
         case .tasks: "checklist"
         case .chat: "bubble.left.and.text.bubble.right"
-        case .projects, .project: "square.stack"
+        case .projects, .project: "square.3.layers.3d"
         case .library: "book.closed"
         case .machines: "desktopcomputer"
         case .settings: "gearshape"
@@ -66,8 +66,8 @@ struct RootView: View {
             case .connecting:
                 VStack(spacing: 16) {
                     ProgressView()
-                    Text(model.problem ?? "Reaching the Board…").foregroundStyle(Look.ink2)
-                    if model.problem != nil { Button("Disconnect") { model.disconnect() }.buttonStyle(.glass) }
+                    Text(model.problem ?? "Reaching the Board…").font(Look.body).foregroundStyle(Look.ink2)
+                    if model.problem != nil { Button("Disconnect") { model.disconnect() }.secondaryButton() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity).background(Look.canvas.ignoresSafeArea())
             case .ready: places
@@ -91,20 +91,20 @@ struct RootView: View {
         NavigationSplitView {
             List(selection: $spot) {
                 Section("Now") {
-                    Label(Spot.today.title, systemImage: Spot.today.symbol)
-                        .badge(model.board.needs.count).tag(Spot.today)
+                    Label(Spot.today.title, systemImage: Spot.today.symbol).symbolVariant(.none)
+                        .badge(model.visibleNeeds.count).tag(Spot.today)
                     if let chief = model.board.chief {
-                        Label(Spot.chief.title, systemImage: Spot.chief.symbol)
+                        Label(Spot.chief.title, systemImage: Spot.chief.symbol).symbolVariant(.none)
                             .badge(chief.on ? chief.waiting : 0).tag(Spot.chief)
                     }
                 }
                 Section("Workspace") {
-                    Label(Spot.tasks.title, systemImage: Spot.tasks.symbol).tag(Spot.tasks)
-                    Label(Spot.chat.title, systemImage: Spot.chat.symbol).tag(Spot.chat)
-                    Label(Spot.projects.title, systemImage: Spot.projects.symbol)
+                    Label(Spot.tasks.title, systemImage: Spot.tasks.symbol).symbolVariant(.none).tag(Spot.tasks)
+                    Label(Spot.chat.title, systemImage: Spot.chat.symbol).symbolVariant(.none).tag(Spot.chat)
+                    Label(Spot.projects.title, systemImage: Spot.projects.symbol).symbolVariant(.none)
                         .badge(model.board.projects.count).tag(Spot.projects)
-                    Label(Spot.library.title, systemImage: Spot.library.symbol).tag(Spot.library)
-                    Label(Spot.machines.title, systemImage: Spot.machines.symbol)
+                    Label(Spot.library.title, systemImage: Spot.library.symbol).symbolVariant(.none).tag(Spot.library)
+                    Label(Spot.machines.title, systemImage: Spot.machines.symbol).symbolVariant(.none)
                         .badge(model.board.machines.count).tag(Spot.machines)
                 }
             }
@@ -113,11 +113,12 @@ struct RootView: View {
                 VStack(spacing: 0) {
                     Rectangle().fill(Look.line).frame(height: 0.5).padding(.horizontal, 12)
                     Button { spot = .settings } label: {
-                        Label("Settings", systemImage: "gearshape")
+                        Label("Settings", systemImage: "gearshape").symbolVariant(.none)
+                            .font(Look.secondary.weight(spot == .settings ? .semibold : .medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(spot == .settings ? Look.brandSoft : .clear, in: .rect(cornerRadius: 9))
-                            .foregroundStyle(spot == .settings ? Look.brandInk : Look.ink2)
+                            .background(spot == .settings ? Look.sidebarPick : .clear, in: .rect(cornerRadius: 9))
+                            .foregroundStyle(spot == .settings ? Look.ink : Look.ink2)
                     }
                     .buttonStyle(.plain).padding(12).keyboardShortcut(",")
                 }
@@ -151,7 +152,7 @@ struct RootView: View {
                             }
                     }
                 }
-                .badge(item == .today ? model.board.needs.count : item == .chief ? (model.board.chief?.on == true ? model.board.chief?.waiting ?? 0 : 0) : 0)
+                .badge(item == .today ? model.visibleNeeds.count : item == .chief ? (model.board.chief?.on == true ? model.board.chief?.waiting ?? 0 : 0) : 0)
             }
         }
         .tint(Look.brand)
@@ -199,7 +200,7 @@ struct ProblemBar: View {
         if let problem = model.problem {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(Look.warn).accessibilityHidden(true)
-                Text(problem).font(.subheadline).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
+                Text(problem).font(Look.secondary).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if model.board.at > 0 { Ago(at: model.board.at) }
             }

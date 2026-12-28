@@ -5,6 +5,7 @@ import SwiftUI
 enum Look {
     static let canvas = pair(0xF3F5EF, 0x0D110B)
     static let sidebar = pair(0xE9EFE2, 0x11160F)
+    static let sidebarPick = pair(0xD8E0CE, 0x1F271B)
     static let surface = pair(0xFFFFFF, 0x222B1E)
     static let band = pair(0xE9EDE3, 0x161C13)
     static let inset = pair(0xF1F4EC, 0x192016)
@@ -69,21 +70,28 @@ enum Look {
 
     private static func place(_ name: String) -> Int { name.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF } % hues.count }
 
+    // Mac matches the drawing scale (26 / 15.5 / 15 / 14 / 13 / 12); iPhone uses system Dynamic Type styles.
     #if os(macOS)
-    static var title: Font { .system(.title, design: .rounded, weight: .bold) }
+    static let title = Font.system(size: 26, weight: .bold, design: .rounded)
+    static let heading = Font.system(size: 15.5, weight: .bold, design: .rounded)
+    static let name = Font.system(size: 15, weight: .semibold)
+    static let body = Font.system(size: 14)
+    static let secondary = Font.system(size: 13)
+    static let small = Font.system(size: 12)
+    static let mono = Font.system(size: 13, design: .monospaced)
+    static let pill = Font.system(size: 12, weight: .semibold, design: .rounded)
     #else
-    static var title: Font { .system(.title2, design: .rounded, weight: .bold) }
+    static let title = Font.system(.title2, design: .rounded, weight: .bold)
+    static let heading = Font.system(.headline, design: .rounded, weight: .bold)
+    static let name = Font.system(.headline, weight: .semibold)
+    static let body = Font.body
+    static let secondary = Font.subheadline
+    static let small = Font.footnote
+    static let mono = Font.subheadline.monospaced()
+    static let pill = Font.system(.footnote, design: .rounded, weight: .semibold)
     #endif
-    static var heading: Font { .system(.headline, design: .rounded, weight: .bold) }
-    static var name: Font { .system(.headline, weight: .semibold) }
 
-    static func clock(_ date: Date) -> String {
-        date.formatted(Date.VerbatimFormatStyle(
-            format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
-            timeZone: .current,
-            calendar: .current
-        ))
-    }
+    static func clock(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
 }
 
 extension Color {
@@ -115,36 +123,14 @@ private struct RaisedSurface: ViewModifier {
 }
 
 extension View {
-    func mainButton() -> some View { accentButton(large: true) }
-
-    @ViewBuilder func accentButton(large: Bool = false) -> some View {
-        #if DEBUG && os(macOS)
-        modifier(OffscreenGlassModifier(prominent: true, large: large))
-        #else
-        if large {
-            buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.large)
-        } else {
-            buttonStyle(.glassProminent).tint(Look.brandFill)
-        }
-        #endif
-    }
-
-    @ViewBuilder func glassButton() -> some View {
-        #if DEBUG && os(macOS)
-        modifier(OffscreenGlassModifier(prominent: false, large: false))
-        #else
-        buttonStyle(.glass)
-        #endif
-    }
+    func mainButton() -> some View { buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.large) }
+    func secondaryButton() -> some View { foregroundStyle(Look.ink).buttonStyle(.glass) }
 
     func focusCard(padding: CGFloat = 18) -> some View {
-        self.padding(padding).frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(RaisedSurface(radius: Look.cardRadius))
+        self.padding(padding).frame(maxWidth: .infinity, alignment: .leading).modifier(RaisedSurface(radius: Look.cardRadius))
     }
 
-    func focusSheetChrome() -> some View {
-        modifier(RaisedSurface(radius: Look.sheetRadius))
-    }
+    func focusSheetChrome() -> some View { modifier(RaisedSurface(radius: Look.sheetRadius)) }
 
     func tonalBand(padding: CGFloat = 16) -> some View {
         self.padding(padding).frame(maxWidth: .infinity, alignment: .leading)
@@ -165,110 +151,12 @@ extension View {
     }
 }
 
-#if DEBUG && os(macOS)
-extension EnvironmentValues {
-    @Entry var offscreenBoardPicture = false
-    @Entry var offscreenBoardWidth: CGFloat? = nil
-}
-
-/// Pure-SwiftUI visual stand-ins used ONLY during offscreen ImageRenderer snapshots where AppKit controls draw ⊘.
-private struct OffscreenGlassModifier: ViewModifier {
-    var prominent: Bool
-    var large: Bool
-    @Environment(\.offscreenBoardPicture) private var offscreen
-    @Environment(\.isEnabled) private var enabled
-    @Environment(\.controlSize) private var controlSize
-
-    func body(content: Content) -> some View {
-        if offscreen {
-            content.buttonStyle(OffscreenCapsuleButtonStyle(prominent: prominent, large: large, small: controlSize == .small, enabled: enabled))
-        } else if prominent {
-            if large {
-                content.buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.large)
-            } else {
-                content.buttonStyle(.glassProminent).tint(Look.brandFill)
-            }
-        } else {
-            content.buttonStyle(.glass)
-        }
-    }
-}
-
-private struct OffscreenCapsuleButtonStyle: ButtonStyle {
-    var prominent: Bool
-    var large: Bool
-    var small: Bool
-    var enabled: Bool
-    @Environment(\.colorScheme) private var scheme
-
-    func makeBody(configuration: Configuration) -> some View {
-        let padH: CGFloat = large ? 18 : small ? 12 : 14
-        let padV: CGFloat = large ? 9 : small ? 5 : 7
-        let fill: Color = prominent
-            ? (enabled ? Look.brandFill : Look.band)
-            : (scheme == .dark ? Look.surface.opacity(0.95) : Look.surface)
-        let ink: Color = prominent
-            ? (enabled ? .white : Look.ink3)
-            : (enabled ? Look.ink : Look.ink3)
-        let border: Color = prominent
-            ? (enabled ? .clear : Look.line)
-            : (scheme == .dark ? Look.surfaceBorderDark : Look.lineStrong)
-        return configuration.label
-            .font(.system(small ? .footnote : .subheadline, design: .rounded, weight: .semibold))
-            .foregroundStyle(ink)
-            .padding(.horizontal, padH).padding(.vertical, padV)
-            .background(fill, in: .capsule)
-            .overlay { Capsule().strokeBorder(border, lineWidth: 1) }
-    }
-}
-
-enum OffscreenControl {
-    static func toggleSwitch(_ on: Bool) -> some View {
-        Capsule()
-            .fill(on ? Look.brandFill : Look.track)
-            .frame(width: 40, height: 22)
-            .overlay(alignment: on ? .trailing : .leading) {
-                Circle().fill(.white).frame(width: 18, height: 18).padding(2)
-            }
-    }
-
-    static func field(_ text: String, placeholder: String, monospaced: Bool = false, lines: Int = 1) -> some View {
-        let shown = text.isEmpty ? placeholder : text
-        return Text(verbatim: shown)
-            .font(monospaced ? .subheadline.monospaced() : .body)
-            .foregroundStyle(text.isEmpty ? Look.ink3 : Look.ink)
-            .frame(maxWidth: .infinity, minHeight: lines > 1 ? CGFloat(lines) * 20 : nil, alignment: .topLeading)
-    }
-
-    static func segmented(_ items: [String], selected: Int) -> some View {
-        HStack(spacing: 2) {
-            ForEach(Array(items.enumerated()), id: \.offset) { idx, title in
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(idx == selected ? Look.ink : Look.ink2)
-                    .padding(.horizontal, 14).padding(.vertical, 6)
-                    .background(idx == selected ? Look.surface : .clear, in: .capsule)
-            }
-        }
-        .padding(3)
-        .background(Look.band, in: .capsule)
-        .overlay { Capsule().strokeBorder(Look.line, lineWidth: 0.5) }
-    }
-
-    static func chip(_ text: String) -> some View {
-        Text(verbatim: text)
-            .font(.subheadline.weight(.medium)).monospacedDigit()
-            .foregroundStyle(Look.ink)
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(Look.band, in: .rect(cornerRadius: 8))
-    }
-}
-#endif
-
-/// Scrolling screen resting flat on Look.canvas. Top-aligned header keeps every H1 at the same vertical position.
+/// Scrolling screen resting flat on Look.canvas. On iPhone the inline nav title stays empty until the large title scrolls away.
 struct Screen<Content: View, Trailing: View>: View {
     var title: String
     var lede: String?
+    var barTitle: String?
+    var backTitle: String?
     var width: CGFloat = 880
     var wideCap = true
     var centered = false
@@ -277,11 +165,15 @@ struct Screen<Content: View, Trailing: View>: View {
     @ViewBuilder var trailing: Trailing
     @State private var height: CGFloat = 0
     @State private var availableWidth: CGFloat = 0
+    @State private var scrolled = false
 
-    init(title: String, lede: String? = nil, width: CGFloat = 880, wideCap: Bool = true, centered: Bool = false, barred: Bool = false,
+    init(title: String, lede: String? = nil, barTitle: String? = nil, backTitle: String? = nil,
+         width: CGFloat = 880, wideCap: Bool = true, centered: Bool = false, barred: Bool = false,
          @ViewBuilder content: () -> Content, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
         self.title = title
         self.lede = lede
+        self.barTitle = barTitle
+        self.backTitle = backTitle
         self.width = width
         self.wideCap = wideCap
         self.centered = centered
@@ -290,95 +182,88 @@ struct Screen<Content: View, Trailing: View>: View {
         self.trailing = trailing()
     }
 
-    #if DEBUG && os(macOS)
-    @Environment(\.offscreenBoardPicture) private var offscreen
-    @Environment(\.offscreenBoardWidth) private var offscreenWidth
-    #endif
-
-    private var effectiveWidth: CGFloat {
-        #if DEBUG && os(macOS)
-        return offscreenWidth ?? availableWidth
-        #else
-        return availableWidth
-        #endif
-    }
-
     private var effectiveMaxWidth: CGFloat {
         #if os(macOS)
-        if wideCap, effectiveWidth > 1280 { return min(1120, effectiveWidth - 160) }
-        return width
+        wideCap && availableWidth > 1280 ? min(1120, availableWidth - 160) : width
         #else
-        return width
+        width
         #endif
     }
 
     private var horizontalPadding: CGFloat {
         #if os(macOS)
-        if effectiveWidth > 0 && effectiveWidth < 460 { return 18 }
-        return effectiveWidth > 0 && effectiveWidth < 760 ? 24 : 40
+        availableWidth > 0 && availableWidth < 760 ? 24 : 40
         #else
-        return 18
+        18
         #endif
     }
 
     var body: some View {
-        #if DEBUG && os(macOS)
-        if offscreen {
-            contents.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: centered ? .center : .top)
-                .background(Look.canvas)
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
-        } else {
-            scrolling
-        }
-        #else
-        scrolling
-        #endif
-    }
-
-    private var contents: some View {
-        VStack(alignment: .leading, spacing: Look.gap) {
-            if !title.isEmpty {
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title).font(Look.title).foregroundStyle(Look.ink)
-                            .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
-                        if let lede, !lede.isEmpty {
-                            Text(lede).font(.subheadline).foregroundStyle(Look.ink2)
-                                .fixedSize(horizontal: false, vertical: true)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Look.gap) {
+                #if os(macOS)
+                if let backTitle { BackLink(backTitle) }
+                #endif
+                if !title.isEmpty {
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(title).font(Look.title).foregroundStyle(Look.ink)
+                                .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+                            if let lede, !lede.isEmpty {
+                                Text(lede).font(Look.secondary).foregroundStyle(Look.ink2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
+                        Spacer(minLength: 8)
+                        trailing
                     }
-                    Spacer(minLength: 8)
-                    trailing
                 }
+                content
             }
-            content
+            .frame(maxWidth: effectiveMaxWidth, alignment: .leading)
+            #if os(macOS)
+            .padding(.horizontal, horizontalPadding).padding(.top, backTitle == nil ? 28 : 18).padding(.bottom, 28)
+            #else
+            .padding(.horizontal, horizontalPadding).padding(.top, 4).padding(.bottom, 28)
+            #endif
+            .frame(maxWidth: .infinity, minHeight: centered ? height : nil, alignment: centered ? .center : .top)
         }
-        .frame(maxWidth: effectiveMaxWidth, alignment: .leading)
-        #if os(macOS)
-        .padding(.horizontal, horizontalPadding).padding(.top, 28).padding(.bottom, 24)
-        #else
-        .padding(.horizontal, horizontalPadding).padding(.top, 8).padding(.bottom, 28)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            availableWidth = size.width
+            height = size.height
+        }
+        #if os(iOS)
+        .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > 44 } action: { _, past in scrolled = past }
+        .navigationTitle(scrolled ? (barTitle ?? title) : "")
+        .toolbarTitleDisplayModeInline()
         #endif
-        .frame(maxWidth: .infinity, alignment: .center)
-    }
-
-    private var scrolling: some View {
-        ScrollView { contents.frame(minHeight: centered ? height : nil) }
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                availableWidth = size.width
-                height = size.height
-            }
-            .scrollContentBackground(.hidden)
-            .background(Look.canvas.ignoresSafeArea())
-            .scrollEdgeEffectStyle(.soft, for: .bottom)
-            .scrollEdgeEffectStyle(barred ? .hard : .soft, for: .top)
+        .scrollContentBackground(.hidden)
+        .background(Look.canvas.ignoresSafeArea())
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .scrollEdgeEffectStyle(barred ? .hard : .soft, for: .top)
     }
 }
 
-/// Raised white/lifted sheet strictly for items needing your decision or input.
+struct BackLink: View {
+    @Environment(\.dismiss) private var dismiss
+    var title: String
+
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
+        Button { dismiss() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
+                Text(title).font(Look.secondary.weight(.medium))
+            }
+            .foregroundStyle(Look.brand)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct FocusSheet<Content: View>: View {
     @ViewBuilder var content: Content
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Group(subviews: content) { rows in
@@ -388,13 +273,11 @@ struct FocusSheet<Content: View>: View {
                 }
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 2)
-        .modifier(RaisedSurface(radius: Look.sheetRadius))
+        .padding(.horizontal, 20).padding(.vertical, 2)
+        .focusSheetChrome()
     }
 }
 
-/// Hairline-underlined section header resting directly on Look.canvas.
 struct OpenSection<Content: View, Trailing: View>: View {
     var title: String
     var note: String?
@@ -417,7 +300,7 @@ struct OpenSection<Content: View, Trailing: View>: View {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).font(Look.heading).foregroundStyle(Look.ink).accessibilityAddTraits(.isHeader)
-                        if let note, !note.isEmpty { Text(note).font(.footnote).foregroundStyle(Look.ink3) }
+                        if let note, !note.isEmpty { Text(note).font(Look.small).foregroundStyle(Look.ink3) }
                     }
                     Spacer(minLength: 8)
                     trailing
@@ -429,7 +312,6 @@ struct OpenSection<Content: View, Trailing: View>: View {
     }
 }
 
-/// Hairline-separated rows directly on Look.canvas (no card chrome).
 struct OpenList<Content: View>: View {
     var rowPadding: CGFloat = 10
     @ViewBuilder var content: Content
@@ -498,15 +380,97 @@ private struct TwoColumnLayout: Layout {
     }
 }
 
+/// Shared key/value or key/control row for Settings, Chief settings, and New project.
+struct LabeledRow<Trailing: View>: View {
+    var title: String
+    var note: String?
+    @ViewBuilder var trailing: Trailing
+
+    init(_ title: String, note: String? = nil, @ViewBuilder trailing: () -> Trailing) {
+        self.title = title
+        self.note = note
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Look.body).foregroundStyle(Look.ink)
+                if let note, !note.isEmpty { Text(note).font(Look.small).foregroundStyle(Look.ink3) }
+            }
+            Spacer(minLength: 12)
+            trailing
+        }
+    }
+}
+
+extension LabeledRow where Trailing == Text {
+    init(_ title: String, value: String, monospaced: Bool = false) {
+        self.init(title) {
+            Text(value).font(monospaced ? Look.mono : Look.secondary).foregroundStyle(Look.ink2).monospacedDigit()
+        }
+    }
+}
+
+struct SwitchRow: View {
+    var title: String
+    var note: String?
+    @Binding var isOn: Bool
+    var disabled = false
+
+    var body: some View {
+        LabeledRow(title, note: note) {
+            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).tint(Look.brandFill).disabled(disabled)
+        }
+    }
+}
+
+struct InputField: View {
+    var title: String?
+    var label: String
+    var placeholder: String
+    @Binding var text: String
+    var monospaced = false
+    var lines: ClosedRange<Int>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title { Text(title).font(Look.secondary.weight(.semibold)).foregroundStyle(Look.ink) }
+            Group {
+                if let lines {
+                    TextField(label, text: $text, prompt: Text(placeholder), axis: .vertical).lineLimit(lines)
+                } else {
+                    TextField(label, text: $text, prompt: Text(placeholder))
+                }
+            }
+            .textFieldStyle(.plain)
+            .font(monospaced ? Look.mono : Look.body)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(monospaced ? .never : .sentences)
+            #endif
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Look.inset, in: .rect(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
+            .accessibilityLabel(label)
+        }
+    }
+}
+
 struct AlertBanner: View {
     var text: String
     var symbol = "exclamationmark.triangle"
+    var dismiss: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: symbol).foregroundStyle(Look.warn).accessibilityHidden(true)
-            Text(text).font(.subheadline).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+            Text(text).font(Look.secondary).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let dismiss {
+                Button("Close", systemImage: "xmark", action: dismiss)
+                    .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(Look.warn)
+            }
         }
         .padding(.horizontal, 16).padding(.vertical, 13)
         .background(Look.warnSoft, in: .rect(cornerRadius: 16))
@@ -520,22 +484,18 @@ struct ProjectDot: View {
 
     var body: some View {
         Group {
-            if hollow {
-                Circle().strokeBorder(Look.ink3, lineWidth: 1.75)
-            } else {
-                Circle().fill(Look.hue(name))
-            }
+            if hollow { Circle().strokeBorder(Look.ink3, lineWidth: 1.75) } else { Circle().fill(Look.hue(name)) }
         }
         .frame(width: size, height: size).accessibilityHidden(true)
     }
 }
 
 struct Chevron: View {
-    var body: some View { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Look.ink3).accessibilityHidden(true) }
+    var body: some View { Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Look.ink3).accessibilityHidden(true) }
 }
 
 struct Away: View {
-    var body: some View { Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold)).foregroundStyle(Look.ink3).accessibilityHidden(true) }
+    var body: some View { Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Look.ink3).accessibilityHidden(true) }
 }
 
 struct Tag: View {
@@ -556,15 +516,13 @@ struct Tag: View {
             if let symbol { Image(systemName: symbol).imageScale(.small).accessibilityHidden(true) }
             Text(text)
         }
-        .font(.system(.caption, design: .rounded, weight: .semibold)).foregroundStyle(ink)
+        .font(Look.pill).foregroundStyle(ink)
         .padding(.horizontal, 9).padding(.vertical, 3)
         .background(fill, in: .capsule).fixedSize()
     }
 
     init(_ text: String, symbol: String? = nil, tone: Tone = .plain) {
-        self.text = text
-        self.symbol = symbol
-        self.tone = tone
+        self.text = text; self.symbol = symbol; self.tone = tone
     }
 
     init(state: String) {
@@ -594,7 +552,7 @@ struct Ago: View {
         TimelineView(.periodic(from: .now, by: 20)) { _ in
             Text(at.date, format: .relative(presentation: .named, unitsStyle: .abbreviated))
         }
-        .font(.caption).foregroundStyle(Look.ink3).monospacedDigit()
+        .font(Look.small).foregroundStyle(Look.ink3).monospacedDigit()
     }
 }
 
@@ -614,7 +572,7 @@ struct TaskCount: View {
         if !project.tasks.isEmpty {
             HStack(spacing: 8) {
                 Bar(part: project.progress, color: Look.hue(project.name), height: 5).frame(maxWidth: 96)
-                Text("\(project.done) of \(project.tasks.count) done").font(.caption).foregroundStyle(Look.ink3).monospacedDigit()
+                Text("\(project.done) of \(project.tasks.count) done").font(Look.small).foregroundStyle(Look.ink3).monospacedDigit()
             }
             .accessibilityElement(children: .combine)
         }
@@ -645,10 +603,9 @@ struct LiveStep: View {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Image(systemName: "circle.fill").font(.system(size: 7)).foregroundStyle(color)
                     .symbolEffect(.pulse, isActive: !reduceMotion).accessibilityHidden(true)
-                Text(text).font(.subheadline).foregroundStyle(Look.ink2).lineLimit(lines).multilineTextAlignment(.leading)
+                Text(text).font(Look.secondary).foregroundStyle(Look.ink2).lineLimit(lines).multilineTextAlignment(.leading)
             }
             .accessibilityElement(children: .combine).accessibilityLabel("Right now: \(text)")
         }
     }
 }
-

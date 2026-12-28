@@ -18,20 +18,11 @@ struct ChatScreen: View {
     @State private var fresh = false
     @FocusState private var writing: Bool
     @State private var availableWidth: CGFloat = 0
-    #if DEBUG && os(macOS)
-    @Environment(\.offscreenBoardPicture) private var offscreen
-    @Environment(\.offscreenBoardWidth) private var offscreenWidth
-    #endif
 
     #if DEBUG
     init(target: ChatTarget, title: String, sample: ChatView? = nil) {
-        self.target = target
-        self.title = title
-        self.sample = sample
-        if let sample {
-            _chat = State(initialValue: sample)
-            _loaded = State(initialValue: true)
-        }
+        self.target = target; self.title = title; self.sample = sample
+        if let sample { _chat = State(initialValue: sample); _loaded = State(initialValue: true) }
     }
     #endif
 
@@ -40,14 +31,7 @@ struct ChatScreen: View {
     private var promptText: String { target == .board("main") ? "Message all projects…" : "Message \(title)…" }
 
     #if os(macOS)
-    private var effectiveWidth: CGFloat {
-        #if DEBUG
-        offscreenWidth ?? availableWidth
-        #else
-        availableWidth
-        #endif
-    }
-    private var horizontalPadding: CGFloat { effectiveWidth > 0 && effectiveWidth < 460 ? 18 : effectiveWidth > 0 && effectiveWidth < 760 ? 24 : 40 }
+    private var horizontalPadding: CGFloat { availableWidth > 0 && availableWidth < 760 ? 24 : 40 }
     private var contentMaxWidth: CGFloat { 880 }
     #else
     private var horizontalPadding: CGFloat { 18 }
@@ -59,25 +43,39 @@ struct ChatScreen: View {
             #if os(macOS)
             macHeader
             #endif
-            #if DEBUG && os(macOS)
-            if offscreen {
-                messageStack
-                    .frame(maxWidth: contentMaxWidth, alignment: .leading)
-                    .padding(.horizontal, horizontalPadding).padding(.top, 10).padding(.bottom, 16)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                composer
-            } else {
-                liveScroll
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if loaded, chat.messages.isEmpty, pending == nil { empty }
+                    ForEach(chat.messages) { Bubble(mine: $0.mine, text: $0.text, speaker: $0.mine ? nil : agentName(shownAgent.instanceId)) }
+                    if let pending { Bubble(mine: true, text: pending.text, speaker: nil).opacity(0.6) }
+                    if chat.working || pending != nil {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("\(agentName(shownAgent.instanceId)) is writing…").font(Look.secondary).foregroundStyle(Look.ink3)
+                        }
+                    } else if !chat.problem.isEmpty {
+                        Text(chat.problem).font(Look.secondary).foregroundStyle(Look.bad)
+                    }
+                }
+                .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                .padding(.horizontal, horizontalPadding).padding(.top, 10).padding(.bottom, 24)
+                .frame(maxWidth: .infinity)
             }
-            #else
-            liveScroll
+            .scrollContentBackground(.hidden)
+            .background(Look.canvas)
+            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.top, for: .alignment)
+            .scrollDismissesKeyboard(.interactively)
+            #if os(iOS)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
+            #endif
+            #if os(macOS)
+            composer
             #endif
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         .background(Look.canvas.ignoresSafeArea())
-        #if DEBUG && os(macOS)
-        .safeAreaBar(edge: .bottom) { if !offscreen { composer } }
-        #else
+        #if os(iOS)
         .safeAreaBar(edge: .bottom) { composer }
         #endif
         .navigationTitle(title).toolbarTitleDisplayModeInline()
@@ -87,61 +85,9 @@ struct ChatScreen: View {
         #endif
         .task(id: target) {
             #if DEBUG
-            if let sample {
-                chat = sample
-                loaded = true
-                return
-            }
+            if let sample { chat = sample; loaded = true; return }
             #endif
             await follow()
-        }
-    }
-
-    private var liveScroll: some View {
-        ScrollView {
-            messageStack
-                .frame(maxWidth: contentMaxWidth, alignment: .leading)
-                .padding(.horizontal, horizontalPadding)
-                #if os(macOS)
-                .padding(.top, 10).padding(.bottom, 24)
-                #else
-                .padding(.top, 12).padding(.bottom, 24)
-                #endif
-                .frame(maxWidth: .infinity)
-        }
-        .defaultScrollAnchor(.bottom)
-        .defaultScrollAnchor(.top, for: .alignment)
-        .scrollDismissesKeyboard(.interactively)
-        .scrollEdgeEffectStyle(.soft, for: .all)
-    }
-
-    private var messageStack: some View {
-        LazyVStack(alignment: .leading, spacing: 20) {
-            if loaded, chat.messages.isEmpty, pending == nil { empty }
-            ForEach(chat.messages) { message in
-                Bubble(mine: message.mine, text: message.text, speaker: message.mine ? nil : agentName(shownAgent.instanceId))
-            }
-            if let pending { Bubble(mine: true, text: pending.text, speaker: nil).opacity(0.6) }
-            if chat.working || pending != nil {
-                HStack(spacing: 8) {
-                    #if DEBUG && os(macOS)
-                    if offscreen {
-                        HStack(spacing: 3) {
-                            Circle().fill(Look.brandFill).frame(width: 5, height: 5)
-                            Circle().fill(Look.brandFill.opacity(0.6)).frame(width: 5, height: 5)
-                            Circle().fill(Look.brandFill.opacity(0.3)).frame(width: 5, height: 5)
-                        }
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                    #else
-                    ProgressView().controlSize(.small)
-                    #endif
-                    Text("\(agentName(shownAgent.instanceId)) is writing…").font(.subheadline).foregroundStyle(Look.ink3)
-                }
-            } else if !chat.problem.isEmpty {
-                Text(chat.problem).font(.subheadline).foregroundStyle(Look.bad)
-            }
         }
     }
 
@@ -152,8 +98,8 @@ struct ChatScreen: View {
             Spacer(minLength: 8)
             if isBoardChat {
                 HStack(spacing: 8) {
-                    agentMenu.glassButton()
-                    Button("Start over") { fresh = true; chat.messages = []; writing = true }.glassButton()
+                    agentMenu.secondaryButton().controlSize(.large)
+                    Button("Start over") { fresh = true; chat.messages = []; writing = true }.secondaryButton().controlSize(.large)
                 }
             }
         }
@@ -169,9 +115,9 @@ struct ChatScreen: View {
                 .font(Look.heading).foregroundStyle(Look.ink)
             if isBoardChat {
                 Text("Your message goes to an agent in T3 Code. It reads the real sessions first, passes work on to the right one, and asks you before anything that's hard to undo.")
-                    .font(.body).foregroundStyle(Look.ink2).frame(maxWidth: 640, alignment: .leading)
+                    .font(Look.body).foregroundStyle(Look.ink2).frame(maxWidth: 640, alignment: .leading)
                 ForEach(target == .board("main") ? ["What needs me today?", "What is blocked, and on what?", "What finished since yesterday?"] : ["Where does this stand?", "What should happen next?"], id: \.self) { idea in
-                    Button(idea) { draft = idea; writing = true }.buttonStyle(.glass)
+                    Button(idea) { draft = idea; writing = true }.secondaryButton()
                 }
             }
         }
@@ -184,9 +130,7 @@ struct ChatScreen: View {
                 ForEach(model.board.agents) { choice in
                     Menu(agentName(choice.instanceId)) {
                         ForEach(choice.models) { item in
-                            Button {
-                                agent = Agent(instanceId: choice.instanceId, model: item.id)
-                            } label: {
+                            Button { agent = Agent(instanceId: choice.instanceId, model: item.id) } label: {
                                 if shownAgent.model == item.id { Label(item.name, systemImage: "checkmark") } else { Text(item.name) }
                             }
                         }
@@ -205,28 +149,14 @@ struct ChatScreen: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: OrivSpacing.xs) {
-            if let problem { Text(problem).font(.subheadline).foregroundStyle(Look.bad) }
+            if let problem { Text(problem).font(Look.secondary).foregroundStyle(Look.bad) }
             if let agent, agent != Agent(instanceId: chat.agent, model: chat.model), !chat.messages.isEmpty {
-                Text("\(agentName(agent.instanceId)) answers from your next message on, in this same chat.").font(.subheadline).foregroundStyle(Look.ink3)
+                Text("\(agentName(agent.instanceId)) answers from your next message on, in this same chat.").font(Look.secondary).foregroundStyle(Look.ink3)
             }
-            if fresh { Text("Your next message starts this chat over. The old one goes to T3 Code's archive.").font(.subheadline).foregroundStyle(Look.ink3) }
+            if fresh { Text("Your next message starts this chat over. The old one goes to T3 Code's archive.").font(Look.secondary).foregroundStyle(Look.ink3) }
             HStack(alignment: .bottom, spacing: 10) {
-                #if DEBUG && os(macOS)
-                if offscreen {
-                    OffscreenControl.field(draft, placeholder: promptText).padding(.vertical, 6)
-                } else {
-                    TextField("Message", text: $draft, prompt: Text(promptText), axis: .vertical)
-                        .textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(.body)
-                        .onKeyPress(.return, phases: .down) { press in
-                            if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
-                            send()
-                            return .handled
-                        }
-                        .padding(.vertical, 6)
-                }
-                #else
                 TextField("Message", text: $draft, prompt: Text(promptText), axis: .vertical)
-                    .textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(.body)
+                    .textFieldStyle(.plain).lineLimit(1...8).focused($writing).font(Look.body)
                     .accessibilityLabel("Message")
                     #if os(macOS)
                     .onKeyPress(.return, phases: .down) { press in
@@ -236,13 +166,12 @@ struct ChatScreen: View {
                     }
                     #endif
                     .padding(.vertical, 6)
-                #endif
                 Button("Send", systemImage: "arrow.up.circle.fill", action: send)
                     .labelStyle(.iconOnly).font(.title2).buttonStyle(.plain)
                     .foregroundStyle(canSend ? Look.brandFill : Look.ink3.opacity(0.45)).disabled(!canSend)
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
-            .modifier(ComposerChrome())
+            .glassEffect(.regular.interactive(), in: .capsule)
         }
         .frame(maxWidth: contentMaxWidth)
         .padding(.horizontal, horizontalPadding).padding(.vertical, 10)
@@ -256,19 +185,13 @@ struct ChatScreen: View {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = UUID().uuidString
         pending = (request, text, chat.messages.count)
-        draft = ""
-        problem = nil
+        draft = ""; problem = nil
         Task {
             do {
                 try await model.say(target, text, request: request, agent: agent, fresh: fresh)
-                agent = nil
-                fresh = false
+                agent = nil; fresh = false
                 await load()
-            } catch {
-                problem = error.localizedDescription
-                draft = text
-                pending = nil
-            }
+            } catch { problem = error.localizedDescription; draft = text; pending = nil }
         }
     }
 
@@ -283,35 +206,10 @@ struct ChatScreen: View {
         do {
             let new = try await model.chat(target)
             if let sent = pending, new.messages.contains(where: { $0.mine && $0.text == sent.text && !chat.messages.map(\.id).contains($0.id) }) { pending = nil }
-            chat = new
-            loaded = true
-            problem = nil
+            chat = new; loaded = true; problem = nil
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
-        } catch {
-            problem = error.localizedDescription
-        }
-    }
-}
-
-private struct ComposerChrome: ViewModifier {
-    #if DEBUG && os(macOS)
-    @Environment(\.offscreenBoardPicture) private var offscreen
-    @Environment(\.colorScheme) private var scheme
-    #endif
-
-    func body(content: Content) -> some View {
-        #if DEBUG && os(macOS)
-        if offscreen {
-            content
-                .background(Look.surface, in: .capsule)
-                .overlay { Capsule().strokeBorder(scheme == .dark ? Look.surfaceBorderDark : Look.lineStrong, lineWidth: 1) }
-        } else {
-            content.glassEffect(.regular.interactive(), in: .capsule)
-        }
-        #else
-        content.glassEffect(.regular.interactive(), in: .capsule)
-        #endif
+        } catch { problem = error.localizedDescription }
     }
 }
 
@@ -325,9 +223,7 @@ struct Bubble: View {
             if mine { Spacer(minLength: 48) }
             VStack(alignment: .leading, spacing: 8) {
                 if !mine, let speaker, !speaker.isEmpty {
-                    Label(speaker, systemImage: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Look.brand)
+                    Label(speaker, systemImage: "sparkles").font(Look.small.weight(.semibold)).foregroundStyle(Look.brand)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(Block.split(text).enumerated()), id: \.offset) { $0.element }
@@ -352,16 +248,16 @@ struct Block: View {
 
     var body: some View {
         switch kind {
-        case .text: Text(rich).font(.body).fixedSize(horizontal: false, vertical: true)
-        case .heading: Text(rich).font(.headline).padding(.top, OrivSpacing.xs)
+        case .text: Text(rich).font(Look.body).fixedSize(horizontal: false, vertical: true)
+        case .heading: Text(rich).font(Look.name).padding(.top, OrivSpacing.xs)
         case .item(let mark):
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(mark).foregroundStyle(Look.ink3).monospacedDigit()
                 Text(rich).fixedSize(horizontal: false, vertical: true)
             }
-            .font(.body)
+            .font(Look.body)
         case .code:
-            ScrollView(.horizontal) { Text(text).font(.subheadline.monospaced()).padding(12) }
+            ScrollView(.horizontal) { Text(text).font(Look.mono).padding(12) }
                 .background(Look.band, in: .rect(cornerRadius: Look.innerRadius))
         }
     }
@@ -373,8 +269,7 @@ struct Block: View {
     }
 
     static func split(_ text: String) -> [Block] {
-        var out: [Block] = []
-        var code: [String]?
+        var out: [Block] = []; var code: [String]?
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") {

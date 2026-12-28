@@ -1,7 +1,7 @@
 import OrivDesign
 import SwiftUI
 
-/// The day as clean open strands directly on Look.canvas: bars where agents worked, hollow rings where something shipped.
+/// The day as open strands on Look.canvas: bars where agents worked, hollow rings where something shipped.
 struct DayStrip: View {
     var projects: [Project]
     @State private var width: CGFloat = 0
@@ -36,7 +36,7 @@ struct DayStrip: View {
     private func strand(_ project: Project, from: Date, length: Double) -> some View {
         let color = Look.hue(project.name)
         return HStack(spacing: 10) {
-            Text(project.name).font(.footnote.weight(.medium)).foregroundStyle(Look.ink2)
+            Text(project.name).font(Look.small.weight(.medium)).foregroundStyle(Look.ink2)
                 .lineLimit(1).frame(width: label, alignment: .leading)
             GeometryReader { space in
                 let width = space.size.width
@@ -69,7 +69,7 @@ struct DayStrip: View {
     private func ring(_ color: Color, _ count: Int) -> some View {
         Circle().fill(Look.canvas).overlay { Circle().strokeBorder(color, lineWidth: 2.5) }
             .background { Circle().fill(Look.canvas).padding(-1.5) }
-            .overlay { if count > 1 { Text("\(count)").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Look.ink) } }
+            .overlay { if count > 1 { Text("\(count)").font(.system(size: 9, weight: .bold)).foregroundStyle(Look.ink) } }
             .frame(width: count > 1 ? 15 : 11, height: count > 1 ? 15 : 11)
     }
 
@@ -88,7 +88,7 @@ struct DayStrip: View {
             }
             Text("Now").fontWeight(.semibold).foregroundStyle(Look.ink).fixedSize().position(x: lead + width - 12, y: 8)
         }
-        .font(.caption2).foregroundStyle(Look.ink3).monospacedDigit()
+        .font(Look.small).foregroundStyle(Look.ink3).monospacedDigit()
         .frame(height: 16).padding(.top, 5).accessibilityHidden(true)
     }
 
@@ -112,21 +112,21 @@ struct ShippedList: View {
         OpenList(rowPadding: 9) {
             ForEach(items.prefix(all ? 60 : limit), id: \.1.id) { project, item in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(Look.ok).accessibilityHidden(true)
+                    Image(systemName: "checkmark").font(Look.small.weight(.bold)).foregroundStyle(Look.ok).accessibilityHidden(true)
                     Group {
                         if let url = URL(string: item.url), url.scheme == "https" {
                             Button { openURL(url) } label: {
-                                Text(item.words).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                                Text(item.words).font(Look.body.weight(.medium)).foregroundStyle(Look.ink)
                                     .lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .buttonStyle(.plain).help("Open on GitHub").accessibilityAddTraits(.isLink)
                         } else {
-                            Text(item.words).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
+                            Text(item.words).font(Look.body.weight(.medium)).foregroundStyle(Look.ink)
                                 .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     if showsProject {
-                        Text(project.name).font(.caption).foregroundStyle(Look.ink3)
+                        Text(project.name).font(Look.small).foregroundStyle(Look.ink3)
                     } else {
                         Ago(at: item.at)
                     }
@@ -134,7 +134,7 @@ struct ShippedList: View {
             }
             if items.count > limit {
                 Button(all ? "Show fewer" : "Show all \(items.count)") { withAnimation(.snappy) { all.toggle() } }
-                    .buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.brand)
+                    .buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.brand)
             }
         }
     }

@@ -18,7 +18,7 @@ struct LibraryView: View {
                                 #if os(macOS)
                                 Toggle(isOn: chosen(decision)) { words(decision) }.toggleStyle(.checkbox).tint(Look.brandFill)
                                 Spacer(minLength: 8)
-                                Button("Edit") { editing = decision }.buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink2)
+                                Button("Edit") { editing = decision }.buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink2)
                                 #else
                                 Button { editing = decision } label: { words(decision).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }
                                     .buttonStyle(.plain).accessibilityHint("Edit")
@@ -28,32 +28,27 @@ struct LibraryView: View {
                         }
                     }
                 } trailing: {
-                    Button("Add", systemImage: "plus") { editing = Decision(id: UUID().uuidString, title: "", text: "", on: true) }
-                        .glassButton().controlSize(.small)
+                    Button("Add", systemImage: "plus") { editing = Decision(id: UUID().uuidString, title: "", text: "", on: true) }.secondaryButton()
                 }
             } right: {
                 OpenSection("Design systems") {
                     if library.designs.isEmpty {
                         Text("None saved yet. Open a project, choose Design, and save its design for new projects.")
-                            .font(.subheadline).foregroundStyle(Look.ink2).tonalBand()
+                            .font(Look.secondary).foregroundStyle(Look.ink2).tonalBand()
                     } else {
                         VStack(alignment: .leading, spacing: 14) {
                             ForEach(library.designs) { saved in
-                                DesignCard(design: saved.design, title: saved.name) {
-                                    change { $0.designs.removeAll { $0.id == saved.id } }
-                                }
+                                DesignCard(design: saved.design, title: saved.name) { change { $0.designs.removeAll { $0.id == saved.id } } }
                             }
                         }
                     }
                 } trailing: {
-                    if !library.designs.isEmpty {
-                        Text("\(library.designs.count) saved").font(.subheadline).foregroundStyle(Look.ink3).monospacedDigit()
-                    }
+                    if !library.designs.isEmpty { Text("\(library.designs.count) saved").font(Look.small).foregroundStyle(Look.ink3).monospacedDigit() }
                 }
 
                 OpenSection("Tools and technologies") {
                     if library.stacks.isEmpty {
-                        Text("No stacks saved yet.").font(.subheadline).foregroundStyle(Look.ink3)
+                        Text("No stacks saved yet.").font(Look.secondary).foregroundStyle(Look.ink3)
                     } else {
                         VStack(alignment: .leading, spacing: 18) {
                             ForEach(library.stacks) { item in
@@ -61,7 +56,7 @@ struct LibraryView: View {
                                     HStack {
                                         Text(item.name).font(Look.name).foregroundStyle(Look.ink)
                                         Spacer()
-                                        Button("Edit") { stack = item }.buttonStyle(.plain).font(.subheadline.weight(.medium)).foregroundStyle(Look.ink2)
+                                        Button("Edit") { stack = item }.buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink2)
                                     }
                                     Rectangle().fill(Look.line).frame(height: 0.5)
                                     FactsPanel(facts: item.parts)
@@ -70,12 +65,10 @@ struct LibraryView: View {
                         }
                     }
                 } trailing: {
-                    Button("Add", systemImage: "plus") { stack = Stack(id: UUID().uuidString, name: "", parts: [Fact(name: "Language", value: "")]) }
-                        .glassButton().controlSize(.small)
+                    Button("Add", systemImage: "plus") { stack = Stack(id: UUID().uuidString, name: "", parts: [Fact(name: "Language", value: "")]) }.secondaryButton()
                 }
             }
         }
-        .navigationTitle("Library").toolbarTitleDisplayModeInline()
         .sheet(item: $editing) { DecisionEditor(decision: $0) }
         .sheet(item: $stack) { StackEditor(stack: $0) }
     }
@@ -83,7 +76,7 @@ struct LibraryView: View {
     private func words(_ decision: Decision) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(decision.title).font(Look.name).foregroundStyle(Look.ink)
-            Text(decision.text).font(.subheadline).foregroundStyle(Look.ink3).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            Text(decision.text).font(Look.secondary).foregroundStyle(Look.ink3).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -92,21 +85,15 @@ struct LibraryView: View {
     }
 
     private func change(_ edit: (inout Library) -> Void) {
-        var library = model.board.library
-        edit(&library)
+        var library = model.board.library; edit(&library)
         Task { _ = await model.attempt { try await model.save(library) } }
     }
 }
 
-/// A sheet with Cancel and a main button, sized for the Mac.
 struct EditorSheet<Content: View>: View {
     @Environment(\.dismiss) private var dismiss
-    var title: String
-    var action = "Save"
-    var tall = false
-    var ready: Bool
-    var remove: (() async -> Bool)?
-    var save: () async -> Bool
+    var title: String; var action = "Save"; var tall = false; var ready: Bool
+    var remove: (() async -> Bool)?; var save: () async -> Bool
     @ViewBuilder var content: Content
     @State private var working = false
 
@@ -152,8 +139,7 @@ private struct DecisionEditor: View {
     }
 
     private func save(_ edit: (inout Library) -> Void) async -> Bool {
-        var library = model.board.library
-        edit(&library)
+        var library = model.board.library; edit(&library)
         return await model.attempt { try await model.save(library) }
     }
 }
@@ -185,8 +171,7 @@ private struct StackEditor: View {
     }
 
     private func save(_ edit: (inout Library) -> Void) async -> Bool {
-        var library = model.board.library
-        edit(&library)
+        var library = model.board.library; edit(&library)
         return await model.attempt { try await model.save(library) }
     }
 }
@@ -197,102 +182,50 @@ struct NewProjectView: View {
     @State var new = NewProject()
     @State private var filled = false
     @State private var working = false
-    #if DEBUG && os(macOS)
-    @Environment(\.offscreenBoardPicture) private var offscreen
-    #endif
 
     private var ready: Bool { !new.name.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
         let library = model.board.library
         NavigationStack {
-            Screen(title: "New project", lede: "Starts from your Library choices and opens in T3 Code.") {
+            Screen(title: "New project", lede: "Starts from your Library choices and opens in T3 Code.", backTitle: "Projects") {
                 VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Name").font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
-                        Group {
-                            #if DEBUG && os(macOS)
-                            if offscreen {
-                                OffscreenControl.field(new.name, placeholder: "Budget tracker")
-                            } else {
-                                TextField("Name", text: $new.name, prompt: Text("Budget tracker")).textFieldStyle(.plain).font(.body)
-                            }
-                            #else
-                            TextField("Name", text: $new.name, prompt: Text("Budget tracker")).textFieldStyle(.plain).font(.body)
-                            #endif
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(Look.inset, in: .rect(cornerRadius: 10))
-                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("What is it for?").font(.subheadline.weight(.semibold)).foregroundStyle(Look.ink)
-                        Group {
-                            #if DEBUG && os(macOS)
-                            if offscreen {
-                                OffscreenControl.field(new.goal, placeholder: "One or two sentences", lines: 3)
-                            } else {
-                                TextField("What is it for?", text: $new.goal, prompt: Text("One or two sentences"), axis: .vertical)
-                                    .textFieldStyle(.plain).font(.body).lineLimit(3...6)
-                            }
-                            #else
-                            TextField("What is it for?", text: $new.goal, prompt: Text("One or two sentences"), axis: .vertical)
-                                .textFieldStyle(.plain).font(.body).lineLimit(3...6)
-                            #endif
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(Look.inset, in: .rect(cornerRadius: 10))
-                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Look.lineStrong) }
-                    }
+                    InputField(title: "Name", label: "Name", placeholder: "Budget tracker", text: $new.name)
+                    InputField(title: "What is it for?", label: "What is it for?", placeholder: "One or two sentences", text: $new.goal, lines: 3...6)
                 }
                 .focusCard(padding: 20)
 
                 SplitColumns {
                     OpenSection("Setup") {
                         OpenList(rowPadding: 10) {
-                            pickerRow("Tools and technologies") {
+                            LabeledRow("Tools and technologies") {
                                 Picker("Tools and technologies", selection: $new.stack) {
                                     Text("Decide later").tag(Stack?.none)
                                     ForEach(library.stacks) { Text($0.name).tag(Optional($0)) }
-                                }
+                                }.labelsHidden()
                             }
-                            pickerRow("Design system") {
+                            LabeledRow("Design system") {
                                 Picker("Design system", selection: $new.design) {
                                     Text("Decide later").tag(SavedDesign?.none)
                                     ForEach(library.designs) { Text($0.name).tag(Optional($0)) }
-                                }
+                                }.labelsHidden()
                             }
-                            pickerRow("Machine") {
+                            LabeledRow("Machine") {
                                 Picker("Machine", selection: $new.environment) {
                                     ForEach(model.board.machines.filter { $0.state != "away" }) { Text($0.name).tag($0.environment) }
-                                }
+                                }.labelsHidden()
                             }
-                            pickerRow("Agent") {
+                            LabeledRow("Agent") {
                                 Picker("Agent", selection: $new.agent) {
                                     ForEach(model.board.agents) { choice in
                                         ForEach(choice.models) { Text("\(agentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
                                     }
-                                }
+                                }.labelsHidden()
                             }
-                            HStack(alignment: .center, spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Start building straight away").font(.subheadline.weight(.medium)).foregroundStyle(Look.ink)
-                                    Text("Opens a first session from your goal").font(.caption).foregroundStyle(Look.ink3)
-                                }
-                                Spacer()
-                                #if DEBUG && os(macOS)
-                                if offscreen {
-                                    OffscreenControl.toggleSwitch(new.start)
-                                } else {
-                                    Toggle("Start building straight away", isOn: $new.start).labelsHidden().toggleStyle(.switch).tint(Look.brandFill).disabled(new.goal.isEmpty)
-                                }
-                                #else
-                                Toggle("Start building straight away", isOn: $new.start).labelsHidden().toggleStyle(.switch).tint(Look.brandFill).disabled(new.goal.isEmpty)
-                                #endif
-                            }
+                            SwitchRow(title: "Start building straight away", note: "Opens a first session from your goal", isOn: $new.start, disabled: new.goal.isEmpty)
                         }
                         Text("Saved to docs/project-setup.md so every agent follows your choices from the start.")
-                            .font(.caption).foregroundStyle(Look.ink3).padding(.top, 4)
+                            .font(Look.small).foregroundStyle(Look.ink3).padding(.top, 4)
                     }
                 } right: {
                     OpenSection("How you work") {
@@ -302,26 +235,23 @@ struct NewProjectView: View {
                                     if on { new.decisions.append(decision) } else { new.decisions.removeAll { $0.id == decision.id } }
                                 }
                                 #if os(macOS)
-                                Toggle(decision.title, isOn: binding).toggleStyle(.checkbox).tint(Look.brandFill).font(.subheadline).foregroundStyle(Look.ink)
+                                Toggle(decision.title, isOn: binding).toggleStyle(.checkbox).tint(Look.brandFill).font(Look.body).foregroundStyle(Look.ink)
                                 #else
-                                Toggle(decision.title, isOn: binding).tint(Look.brandFill).font(.subheadline).foregroundStyle(Look.ink)
+                                Toggle(decision.title, isOn: binding).tint(Look.brandFill).font(Look.body).foregroundStyle(Look.ink)
                                 #endif
                             }
                         }
-                    } trailing: {
-                        Text("From Library").font(.caption).foregroundStyle(Look.ink3)
-                    }
+                    } trailing: { Text("From Library").font(Look.small).foregroundStyle(Look.ink3) }
                 }
             } trailing: {
                 #if os(macOS)
                 HStack(spacing: 8) {
-                    Button("Cancel") { dismiss() }.glassButton()
+                    Button("Cancel") { dismiss() }.secondaryButton().controlSize(.large)
                     Button("Create") { create() }.mainButton().disabled(!ready || working)
                 }
                 #endif
             }
             #if os(iOS)
-            .navigationTitle("New project").toolbarTitleDisplayModeInline()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Create") { create() }.disabled(!ready || working) }
@@ -341,19 +271,8 @@ struct NewProjectView: View {
         }
     }
 
-    private func pickerRow<P: View>(_ title: String, @ViewBuilder picker: () -> P) -> some View {
-        HStack {
-            Text(title).font(.subheadline).foregroundStyle(Look.ink)
-            Spacer(minLength: 12)
-            picker().labelsHidden()
-        }
-    }
-
     private func create() {
         working = true
-        Task {
-            if await model.attempt({ try await model.create(new) }) { dismiss() }
-            working = false
-        }
+        Task { if await model.attempt({ try await model.create(new) }) { dismiss() }; working = false }
     }
 }
