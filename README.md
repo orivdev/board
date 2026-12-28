@@ -16,6 +16,7 @@ Agents work on many projects, on several machines, all day. Oriv Board shows wha
 - **One chat for everything, and one for each project.** Your message goes to an agent in [T3 Code](https://t3.codes), which passes work on to the right session. A chat stays in one thread. It never opens extra ones without asking you.
 - **Projects:** found by themselves from T3 Code on every linked machine, with pull request checks, tech stack, a short summary and the design system read from the code.
 - **Library:** your usual tech stacks, designs and working agreements. New projects start from them, saved in files that Claude Code, Codex and Antigravity read.
+- **Chief of staff:** an optional hub feature that watches for changes, prepares a daily brief and queues suggestions for you to approve. The hub API and local commands are available in this version.
 - **Machines:** processor, memory, storage, and the heavy jobs running or waiting in [Oriv Layer](https://github.com/orivdev/layer), by project.
 
 ## Status
@@ -54,11 +55,15 @@ oriv-board pair                      # a one-time code for the first device
 | `oriv-board decisions` | Print your usual choices, for people and agents to read |
 | `oriv-board devices` | List connected devices |
 | `oriv-board forget <name>` | Remove a device |
+| `oriv-board key` | Store a Claude API key from the terminal or stdin |
+| `oriv-board brief` | Run today's Chief brief from the hub's last project picture |
+| `oriv-board learn` | Choose local Claude Code or Codex history to review |
 
 ## Good to know
 
 - Chats and summaries use your own Claude, Codex or Antigravity allowance. Summaries and tasks are written when you ask, unless you switch on "Keep summaries up to date". One reads about 10,000 tokens on the smallest model, only when a project has news, and at most 80 times a day.
-- Everything else is read without AI, and slows down while no app is open. See [how it keeps track](docs/ARCHITECTURE.md#keeping-track).
+- The Chief is off by default. It uses Claude Code for briefs, site reviews and optional history learning. You approve any suggested message, task or brain note. See [how the Chief works](docs/ARCHITECTURE.md#chief-of-staff).
+- The collectors read without AI and slow down while no app is open. See [how it keeps track](docs/ARCHITECTURE.md#keeping-track).
 - A connected device can start work on your machines. The iPhone app asks for Face ID, and you can remove a lost device in Settings.
 - T3 Code's approval lasts 30 days. The Board reminds you before it ends.
 
