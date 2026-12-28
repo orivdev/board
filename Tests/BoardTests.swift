@@ -46,28 +46,22 @@ import Testing
         let eligible = makeNeed(request: "r1", options: twoShort)
         #expect(eligible.quickQuestion != nil)
 
-        // > 18 chars
         let tooLong = makeNeed(request: "r1", options: [Question.Option(label: "Publish right away!"), Question.Option(label: "Wait")])
         #expect(tooLong.quickQuestion == nil)
 
-        // With description
         let described = makeNeed(request: "r1", options: [Question.Option(label: "Publish", description: "Goes live now"), Question.Option(label: "Wait")])
         #expect(described.quickQuestion == nil)
 
-        // 3 options
         let three = makeNeed(request: "r1", options: [Question.Option(label: "One"), Question.Option(label: "Two"), Question.Option(label: "Three")])
         #expect(three.quickQuestion == nil)
 
-        // Multi-select
         let multi = makeNeed(request: "r1", options: twoShort, multiSelect: true)
         #expect(multi.quickQuestion == nil)
 
-        // Two questions
         var twoQuestions = eligible
         twoQuestions.questions.append(eligible.questions[0])
         #expect(twoQuestions.quickQuestion == nil)
 
-        // Non-question kind
         var reply = eligible
         reply.kind = "reply"
         #expect(reply.quickQuestion == nil)
@@ -84,7 +78,7 @@ import Testing
         #expect(await link.answers.isEmpty)
 
         clock.fireAll()
-        await waitUntil { await link.answers.count == 1 && model.pendingAnswers.isEmpty }
+        await waitUntil { await link.answers.count == 1 && !model.hasActiveAnswers }
         let sent = await link.answers
         #expect(sent.count == 1)
         #expect(sent[0].request == "req-1")
@@ -118,13 +112,14 @@ import Testing
         #expect(model.pendingAnswers[need.id]?.label == "Publish")
 
         clock.fireAll()
-        await waitUntil { await link.answers.count == 1 && model.pendingAnswers.isEmpty }
+        await waitUntil { await link.answers.count == 1 && !model.hasActiveAnswers }
         let sent = await link.answers
         #expect(sent.count == 1)
         #expect(sent[0].answer == "Publish")
     }
 
-    @Test func quickAnswerStopsWhenQuestionReplacedOrGone() async throws {
+    // Point 16: vanished or replaced question shows closeable Today banner even when row disappears.
+    @Test func quickAnswerVanishedOrReplacedSetsBannerAndSendsNothing() async throws {
         let clock = FakeClock()
         let link = AnswerFixtureLink()
         let (model, need) = makeModel(link: link, clock: clock)
@@ -132,42 +127,157 @@ import Testing
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
 
-        // Replace with a different request before 5s
-        var updated = Snapshot()
-        updated.needs = [makeNeed(request: "req-2", options: need.questions[0].options!)]
-        model.setSampleBoard(updated)
+        // Vanishes completely while 5s runs
+        model.setSampleBoard(Snapshot())
         #expect(model.pendingAnswers[need.id] == nil)
-        #expect(model.answerProblems[need.id] != nil)
+        #expect(model.answerNotice == "This question changed. Nothing was sent.")
+        model.dismissAnswerNotice()
+        #expect(model.answerNotice == nil)
 
         clock.fireAll()
         await Task.yield()
         #expect(await link.answers.isEmpty)
 
-        // Now queue on req-2, remove question completely before firing
-        let second = updated.needs[0]
-        model.queueQuickAnswer(second, option: second.questions[0].options![0])
+        // Replaced with a different request before 5s
+        var snap = Snapshot()
+        snap.needs = [need]
+        model.setSampleBoard(snap)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
-        model.setSampleBoard(Snapshot())
+        var replaced = Snapshot()
+        replaced.needs = [makeNeed(request: "req-2", options: need.questions[0].options!)]
+        model.setSampleBoard(replaced)
+        #expect(model.pendingAnswers[need.id] == nil)
+        #expect(model.answerNotice == "This question changed. Nothing was sent.")
         clock.fireAll()
         await Task.yield()
         #expect(await link.answers.isEmpty)
     }
 
-    @Test func quickAnswerFailureBringsQuestionBackWithError() async throws {
+    // Point 17: answered requests stay hidden across stale refreshes until the Board drops them (both quick & Send answer).
+    @Test func answeredRequestsStayHiddenUntilBoardDropsThem() async throws {
         let clock = FakeClock()
-        let link = AnswerFixtureLink(failWith: "The Board isn't answering")
+        let link = AnswerFixtureLink(keepNeedInSnapshot: true)
         let (model, need) = makeModel(link: link, clock: clock)
 
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
         clock.fireAll()
+        await waitUntil { await link.answers.count == 1 && !model.hasActiveAnswers }
 
-        await waitUntil { model.pendingAnswers.isEmpty && model.answerProblems[need.id] != nil }
-        #expect(model.answerProblems[need.id] == "The Board isn't answering")
-        #expect(model.board.needs.contains { $0.id == need.id })
+        // Stale snapshot still returned req-1, yet visibleNeeds hides it and another tap is ignored
+        #expect(model.board.needs.contains { $0.request == "req-1" })
+        #expect(model.visibleNeeds.isEmpty)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        #expect(model.pendingAnswers.isEmpty)
+
+        // Once Board drops req-1, answeredRequests is cleared
+        await link.setKeepNeed(false)
+        await model.refresh()
+        #expect(model.answeredRequests.isEmpty)
+
+        // Same for "Send answer" (submitAnswer)
+        let need2 = makeNeed(request: "req-form", options: [Question.Option(label: "One"), Question.Option(label: "Two"), Question.Option(label: "Three")])
+        var snap = Snapshot()
+        snap.needs = [need2]
+        model.setSampleBoard(snap)
+        await link.setKeepNeed(true, request: "req-form")
+        await model.submitAnswer(need2, ["q1": .one("One")])
+        #expect(model.visibleNeeds.isEmpty)
+        await model.submitAnswer(need2, ["q1": .one("Two")])
+        #expect(await link.answers.count == 2)
     }
 
-    @Test func quickAnswerBackgroundFlushSendsImmediatelyOnce() async throws {
+    // Point 18: refusal shows error; connection break during send marks uncertain until "Answer again".
+    @Test func refusalShowsErrorAndConnectionBreakMarksUncertain() async throws {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink(failError: BoardError(text: "Already closed", status: 400))
+        let (model, need) = makeModel(link: link, clock: clock)
+
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        clock.fireAll()
+        await waitUntil { !model.hasActiveAnswers && model.answerProblems[need.id] != nil }
+        #expect(model.answerProblems[need.id] == "Already closed")
+        #expect(!model.isUncertainAnswer(need))
+
+        // Now simulate connection loss mid-send
+        await link.setError(URLError(.networkConnectionLost))
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        clock.fireAll()
+        await waitUntil { !model.hasActiveAnswers && model.isUncertainAnswer(need) }
+        #expect(model.isUncertainAnswer(need))
+
+        // Quick tap blocked while uncertain
+        model.queueQuickAnswer(need, option: need.questions[0].options![1])
+        #expect(model.pendingAnswers.isEmpty)
+
+        // Owner chooses "Answer again"
+        model.retryUncertainAnswer(need)
+        #expect(!model.isUncertainAnswer(need))
+    }
+
+    // Point 19: going to background while a send is already running awaits that send.
+    @Test func backgroundFlushWaitsForAlreadyRunningSend() async throws {
+        let clock = FakeClock()
+        let sendGate = FakeClock()
+        let link = AnswerFixtureLink(sendGate: sendGate)
+        let (model, need) = makeModel(link: link, clock: clock)
+
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        clock.fireAll()
+        // Wait until the network call is actually in flight
+        await sendGate.waitUntilSleeping()
+        #expect(model.hasActiveAnswers)
+        #expect(model.pendingAnswers[need.id]?.sending == true)
+
+        var flushFinished = false
+        let flushTask = Task { @MainActor in
+            await model.flushPendingAnswersForBackground()
+            flushFinished = true
+        }
+        await Task.yield()
+        await Task.yield()
+        #expect(!flushFinished)
+
+        sendGate.fireAll()
+        await flushTask.value
+        #expect(flushFinished)
+        #expect(await link.answers.count == 1)
+        #expect(!model.hasActiveAnswers)
+    }
+
+    // Point 20: full form blocked while pending, and disconnect stops everything.
+    @Test func pendingBlocksFullFormAndDisconnectStopsEverything() async throws {
+        let clock = FakeClock()
+        let sendGate = FakeClock()
+        let link = AnswerFixtureLink(sendGate: sendGate)
+        let (model, need) = makeModel(link: link, clock: clock)
+
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+
+        // Full form cannot submit while quick answer is pending
+        await model.submitAnswer(need, ["q1": .one("Wait")])
+        #expect(await link.answers.isEmpty)
+
+        // Start sending, then disconnect while in flight
+        clock.fireAll()
+        await sendGate.waitUntilSleeping()
+        model.disconnect()
+        #expect(model.pendingAnswers.isEmpty)
+        #expect(!model.hasActiveAnswers)
+        #expect(model.answerNotice == nil)
+        #expect(model.answeredRequests.isEmpty)
+        #expect(model.uncertainAnswers.isEmpty)
+
+        sendGate.fireAll()
+        await Task.yield()
+    }
+
+    @Test func quickAnswerBackgroundFlushSendsQueuedImmediatelyOnce() async throws {
         let clock = FakeClock()
         let link = AnswerFixtureLink()
         let (model, need) = makeModel(link: link, clock: clock)
@@ -179,7 +289,7 @@ import Testing
         let sent = await link.answers
         #expect(sent.count == 1)
         #expect(sent[0].answer == "Publish")
-        #expect(model.pendingAnswers.isEmpty)
+        #expect(!model.hasActiveAnswers)
 
         clock.fireAll()
         await Task.yield()
@@ -262,17 +372,38 @@ private final class FakeClock: @unchecked Sendable {
 
 private actor AnswerFixtureLink: BoardLink {
     struct Sent: Sendable { var request: String; var answer: String }
-    var failWith: String?
+    var failError: (any Error)?
+    var keepNeedInSnapshot: Bool
+    var keptRequest: String = "req-1"
+    var sendGate: FakeClock?
     private(set) var answers: [Sent] = []
 
-    init(failWith: String? = nil) { self.failWith = failWith }
+    init(failError: (any Error)? = nil, keepNeedInSnapshot: Bool = false, sendGate: FakeClock? = nil) {
+        self.failError = failError
+        self.keepNeedInSnapshot = keepNeedInSnapshot
+        self.sendGate = sendGate
+    }
+
+    func setKeepNeed(_ keep: Bool, request: String = "req-1") {
+        keepNeedInSnapshot = keep
+        keptRequest = request
+    }
+
+    func setError(_ error: (any Error)?) { failError = error }
 
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if path == "/v1/snapshot" {
+            if keepNeedInSnapshot {
+                let json = """
+                {"version":1,"at":1,"projects":[],"needs":[{"id":"need-catalog","kind":"question","title":"Publish?","detail":"","project":"catalog","thread":{"environment":"studio","thread":"t1"},"request":"\(keptRequest)","questions":[{"id":"q1","question":"Publish?","options":[{"label":"Publish"},{"label":"Wait"}]}]}]}
+                """
+                return Data(json.utf8)
+            }
             return Data(#"{"version":1,"at":1,"projects":[]}"#.utf8)
         }
         if path == "/v1/answer" {
-            if let failWith { throw BoardError(text: failWith) }
+            if let sendGate { try await sendGate.sleep(.seconds(1)) }
+            if let failError { throw failError }
             let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
             let req = obj?["request"] as? String ?? ""
             let map = obj?["answers"] as? [String: String] ?? [:]

@@ -67,7 +67,7 @@ struct OrivBoardApp: App {
         WindowGroup {
             AppLock { RootView() }.environment(model)
                 .onChange(of: phase) { _, now in
-                    guard now == .background, !model.pendingAnswers.isEmpty else { return }
+                    guard now == .background, model.hasActiveAnswers else { return }
                     let guardTask = BackgroundTaskGuard()
                     guardTask.begin()
                     Task {

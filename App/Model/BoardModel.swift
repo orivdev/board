@@ -32,8 +32,14 @@ final class BoardModel {
     private(set) var chiefPending: ChiefPending?
     private(set) var pendingAnswers: [String: PendingAnswer] = [:]
     private(set) var answerProblems: [String: String] = [:]
+    private(set) var answerNotice: String?
+    private(set) var answeredRequests: Set<String> = []
+    private(set) var uncertainAnswers: Set<String> = []
     var chiefEnabled: Bool { board.chief?.on == true }
+    var visibleNeeds: [Need] { board.needs.filter { !answeredRequests.contains(Self.answerKey($0)) } }
+    var hasActiveAnswers: Bool { !pendingAnswers.isEmpty || !inflightSends.isEmpty }
     @ObservationIgnored private var answerTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inflightSends: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var answerDelay: Duration = .seconds(5)
     @ObservationIgnored var wait: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     @ObservationIgnored var now: () -> Date = { .now }
@@ -52,14 +58,6 @@ final class BoardModel {
     init() {
         #if os(macOS)
         if MacLaunch.testing { phase = .ready; return }
-        #endif
-        #if DEBUG && os(macOS)
-        if ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES_CHIEF"] == "1" {
-            board = ChiefPictures.snapshot()
-            Look.share(board.projects.map(\.name))
-            phase = .ready
-            return
-        }
         #endif
         #if DEBUG
         if let state = Self.launchSampleState() {
@@ -219,8 +217,13 @@ final class BoardModel {
         chiefPending = nil
         for task in answerTasks.values { task.cancel() }
         answerTasks.removeAll()
+        for task in inflightSends.values { task.cancel() }
+        inflightSends.removeAll()
         pendingAnswers.removeAll()
         answerProblems.removeAll()
+        answerNotice = nil
+        answeredRequests.removeAll()
+        uncertainAnswers.removeAll()
         startRelay()
         board = Snapshot()
         phase = .unpaired
@@ -228,6 +231,9 @@ final class BoardModel {
 
     /// Runs while the app is open.
     func follow() async {
+        #if DEBUG
+        if sampleMode { return }
+        #endif
         while !Task.isCancelled {
             if link != nil, board.at == 0 || Self.someoneLooks { await refresh() }
             try? await Task.sleep(for: .seconds(throughCloud ? 12 : board.busy.isEmpty ? 6 : 2))
@@ -281,6 +287,9 @@ final class BoardModel {
     }
 
     private func send(_ method: String, _ path: String, _ body: some Encodable) async throws {
+        #if DEBUG
+        if sampleMode { return }
+        #endif
         guard let link else { throw BoardError(text: "Not connected to the Board") }
         _ = try await link.call(method, path, body: try JSONEncoder().encode(body))
     }
@@ -482,14 +491,44 @@ final class BoardModel {
         }
     }
 
+    static func answerKey(_ need: Need) -> String { "\(need.id)|\(need.request)" }
+
+    func isUncertainAnswer(_ need: Need) -> Bool { uncertainAnswers.contains(Self.answerKey(need)) }
+
+    func dismissAnswerNotice() { answerNotice = nil }
+
+    func retryUncertainAnswer(_ need: Need) {
+        uncertainAnswers.remove(Self.answerKey(need))
+        answerProblems.removeValue(forKey: need.id)
+    }
+
     func answer(_ need: Need, _ answers: [String: Answer]) async throws {
         struct Body: Encodable { var environment: String, thread: String, request: String, answers: [String: Answer] }
         guard let at = need.thread else { return }
         try await send("POST", "/v1/answer", Body(environment: at.environment, thread: at.thread, request: need.request, answers: answers))
     }
 
+    func submitAnswer(_ need: Need, _ answers: [String: Answer]) async {
+        let key = Self.answerKey(need)
+        guard need.thread != nil,
+              pendingAnswers[need.id] == nil,
+              inflightSends[need.id] == nil,
+              !answeredRequests.contains(key),
+              !uncertainAnswers.contains(key) else { return }
+        answerProblems.removeValue(forKey: need.id)
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runAnswerSend(need: need, answers: answers)
+        }
+        inflightSends[need.id] = task
+        await task.value
+    }
+
     func queueQuickAnswer(_ need: Need, option: Question.Option) {
-        guard let quick = need.quickQuestion, need.thread != nil, pendingAnswers[need.id] == nil else { return }
+        let key = Self.answerKey(need)
+        guard let quick = need.quickQuestion, need.thread != nil,
+              pendingAnswers[need.id] == nil, inflightSends[need.id] == nil,
+              !answeredRequests.contains(key), !uncertainAnswers.contains(key) else { return }
         answerProblems.removeValue(forKey: need.id)
         let started = now()
         let pending = PendingAnswer(
@@ -513,45 +552,69 @@ final class BoardModel {
         let queued = pendingAnswers.values.filter { !$0.sending }
         for item in queued {
             answerTasks.removeValue(forKey: item.needId)?.cancel()
-            await dispatchQuickAnswer(needId: item.needId, expectedRequest: item.request)
+            startQuickSend(needId: item.needId, expectedRequest: item.request)
         }
+        let running = Array(inflightSends.values)
+        for task in running { await task.value }
     }
 
     private func waitThenSendQuickAnswer(needId: String, expectedRequest: String) async {
         do { try await wait(answerDelay) } catch { return }
         guard !Task.isCancelled else { return }
-        await dispatchQuickAnswer(needId: needId, expectedRequest: expectedRequest)
+        startQuickSend(needId: needId, expectedRequest: expectedRequest)
     }
 
-    private func dispatchQuickAnswer(needId: String, expectedRequest: String) async {
+    private func startQuickSend(needId: String, expectedRequest: String) {
         guard var pending = pendingAnswers[needId], pending.request == expectedRequest, !pending.sending else { return }
         answerTasks.removeValue(forKey: needId)
         guard let current = board.needs.first(where: { $0.id == needId }), current.request == pending.request else {
             pendingAnswers.removeValue(forKey: needId)
-            answerProblems[needId] = "This question changed. Nothing was sent."
+            answerNotice = "This question changed. Nothing was sent."
             return
         }
         pending.sending = true
         pendingAnswers[needId] = pending
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runAnswerSend(need: current, answers: [pending.questionId: .one(pending.value)])
+        }
+        inflightSends[needId] = task
+    }
+
+    private func runAnswerSend(need: Need, answers: [String: Answer]) async {
+        let key = Self.answerKey(need)
+        defer { inflightSends.removeValue(forKey: need.id) }
         do {
-            try await answer(current, [pending.questionId: .one(pending.value)])
-            pendingAnswers.removeValue(forKey: needId)
-            answerProblems.removeValue(forKey: needId)
-            board.needs.removeAll { $0.id == needId && $0.request == pending.request }
+            try await answer(need, answers)
+            guard !Task.isCancelled else { return }
+            pendingAnswers.removeValue(forKey: need.id)
+            answerProblems.removeValue(forKey: need.id)
+            uncertainAnswers.remove(key)
+            answeredRequests.insert(key)
+            board.needs.removeAll { Self.answerKey($0) == key }
             await refresh()
+        } catch is CancellationError {
+            pendingAnswers.removeValue(forKey: need.id)
         } catch {
-            pendingAnswers.removeValue(forKey: needId)
-            answerProblems[needId] = error.localizedDescription
+            pendingAnswers.removeValue(forKey: need.id)
+            if let boardError = error as? BoardError, boardError.refused {
+                answerProblems[need.id] = boardError.localizedDescription
+            } else {
+                uncertainAnswers.insert(key)
+            }
         }
     }
 
     private func reconcilePendingAnswers() {
+        let liveKeys = Set(board.needs.map(Self.answerKey))
+        answeredRequests.formIntersection(liveKeys)
+        uncertainAnswers.formIntersection(liveKeys)
         for (id, pending) in pendingAnswers where !pending.sending {
             let current = board.needs.first { $0.id == id }
             if current?.request != pending.request {
                 answerTasks.removeValue(forKey: id)?.cancel()
                 pendingAnswers.removeValue(forKey: id)
-                answerProblems[id] = "This question changed. Nothing was sent."
+                answerNotice = "This question changed. Nothing was sent."
             }
         }
     }
@@ -599,7 +662,10 @@ final class BoardModel {
     func summarise(_ project: Project) async throws { try await send("POST", "/v1/summary", ["project": project.id]) }
     func readDesign(_ project: Project) async throws { try await send("POST", "/v1/design", ["project": project.id]) }
     func create(_ project: NewProject) async throws { try await send("POST", "/v1/projects", project) }
-    func save(_ settings: BoardSettings) async throws { try await send("PUT", "/v1/settings", settings) }
+    func save(_ settings: BoardSettings) async throws {
+        try await send("PUT", "/v1/settings", settings)
+        board.settings = settings
+    }
 
     func save(_ library: Library) async throws {
         try await send("PUT", "/v1/library", library)
