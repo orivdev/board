@@ -1,7 +1,7 @@
 //! Collects everything the apps show, and passes the user's messages on to T3 Code.
 
 use crate::{
-    agents, github, layer,
+    agents, chief, github, layer,
     model::{AgentChoice, ChatMessage, ChatView, Design, Fact, Layer, Library, Machine, ModelChoice, Need, NewProject, Place, Project, Pull, Session, Settings, Shipped, Snapshot, Summary, Task, ThreadRef, Update},
     now_ms, start_of_today, starter,
     store::{self, Agent, Config, T3Access},
@@ -26,6 +26,7 @@ const DIVIDER: &str = "\n\n--- The owner's message ---\n\n";
 
 pub struct Hub {
     config: RwLock<Config>,
+    chief: chief::Chief,
     access: T3Access,
     t3: T3,
     live: Mutex<Live>,
@@ -83,6 +84,7 @@ struct Saved {
     moved: BTreeMap<String, String>,
     /// How much the summaries used today.
     used: Used,
+    summary_costs: BTreeMap<String, f64>,
     /// Requests already carried out, so a repeated one is not done twice.
     requests: BTreeMap<String, u64>,
 }
@@ -96,6 +98,18 @@ struct Used {
 }
 
 impl Saved {
+    fn summary_cost(&self, day: &str) -> (f64, f64) {
+        let month = &day[..7];
+        let total = self.summary_costs.iter().filter(|(day, _)| day.starts_with(month)).map(|(_, cost)| cost).sum();
+        (self.summary_costs.get(day).copied().unwrap_or_default(), total)
+    }
+
+    fn count_summary_cost(&mut self, day: &str, cost: f64) {
+        *self.summary_costs.entry(day.into()).or_default() += cost;
+        let oldest = self.summary_costs.last_key_value().map(|(last, _)| last[..7].to_owned()).unwrap_or_default();
+        self.summary_costs.retain(|date, _| date.as_str() >= oldest.as_str());
+    }
+
     fn used_today(&mut self) -> &mut Used {
         if self.used.day != start_of_today() { self.used = Used { day: start_of_today(), ..Default::default() }; }
         &mut self.used
@@ -129,6 +143,7 @@ impl Hub {
         let access: T3Access = store::load("t3.json");
         Self {
             config: RwLock::new(store::load("config.json")),
+            chief: chief::Chief::new(store::home()),
             t3: T3::new(access.clone()),
             access,
             live: Mutex::new(Live { spans: store::load("day.json"), ..Default::default() }),
@@ -149,8 +164,9 @@ impl Hub {
     /// Starts the loops that keep the picture current. Each failure is shown, then tried again.
     ///
     /// The first number is the pause while an app is open, the second while nobody is looking.
-    /// Only the summaries use an agent; everything else just reads.
+    /// Collection stays separate from the Chief worker so a slow model cannot stop it.
     pub fn start(self: &Arc<Self>) {
+        if !self.chief.is_on() { let _ = self.chief.remove_picture_if_off(); }
         self.every(6, 60, Self::read_layer);
         self.every(15, 60, |hub| {
             if hub.live.lock().unwrap().environments.is_empty() { hub.read_places(); }
@@ -168,6 +184,12 @@ impl Hub {
         });
         self.every(20, 60, |hub| {
             if hub.live.lock().unwrap().at > 0 { hub.refresh_summaries(); }
+        });
+        self.every(60, 60, |hub| { if hub.chief.is_on() { let _ = hub.chief.observe(&hub.chief_picture()); }
+            else { let _ = hub.chief.remove_picture_if_off(); } });
+        self.every(60, 60, |hub| { let _ = hub.chief.probe(); });
+        self.every(10, 10, |hub| {
+            if let Err(problem) = hub.chief.work() { hub.chief.report_problem(&problem); }
         });
     }
 
@@ -236,8 +258,10 @@ impl Hub {
     }
 
     fn read_threads(&self) {
+        let places = self.places();
+        if places.is_empty() { return; }
         let mut problem = String::new();
-        for (index, (id, name)) in self.places().into_iter().enumerate() {
+        for (index, (id, name)) in places.into_iter().enumerate() {
             match self.call(&id, "t3_thread_list", json!({ "allProjects": true, "limit": 100 })) {
                 Ok(list) => {
                     let threads = list["threads"].as_array().cloned().unwrap_or_default();
@@ -400,7 +424,7 @@ impl Hub {
         let name = self.places().first().map(|p| p.1.clone()).unwrap_or_default();
         let mut layer = layer::read(&configured, &name);
         if let Some(layer) = &mut layer {
-            let projects = self.snapshot().projects;
+            let projects = self.picture().projects;
             let folders = layer::folders(projects.iter().flat_map(|p| p.places.iter().map(|place| (p.name.as_str(), place.path.as_str()))));
             layer::name_projects(layer, &folders);
         }
@@ -425,10 +449,10 @@ impl Hub {
     fn read_github(&self) {
         let active = now_ms().saturating_sub(14 * DAY);
         let week = jiff::Timestamp::now().checked_sub(jiff::SignedDuration::from_hours(7 * 24)).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default();
-        let repos: Vec<String> = self.snapshot().projects.into_iter().filter(|p| !p.repo.is_empty() && (p.updated_at > active || !self.saved.lock().unwrap().stacks.contains_key(&p.repo))).map(|p| p.repo).collect();
+        let repos: Vec<String> = self.picture().projects.into_iter().filter(|p| !p.repo.is_empty() && (p.updated_at > active || !self.saved.lock().unwrap().stacks.contains_key(&p.repo))).map(|p| p.repo).collect();
         for repo in repos {
             // A project that hasn't moved is checked once an hour, a moving one every five minutes at most.
-            let moved = self.snapshot().projects.iter().find(|p| p.repo == repo).map(|p| if p.state == "running" { now_ms() } else { p.updated_at }).unwrap_or_default();
+            let moved = self.picture().projects.iter().find(|p| p.repo == repo).map(|p| if p.state == "running" { now_ms() } else { p.updated_at }).unwrap_or_default();
             let checked = self.live.lock().unwrap().checked.get(&repo).copied().unwrap_or_default();
             if checked + 3600 * 1000 > now_ms() && (moved < checked || checked + 5 * 60 * 1000 > now_ms()) { continue; }
             self.live.lock().unwrap().checked.insert(repo.clone(), now_ms());
@@ -457,10 +481,19 @@ impl Hub {
 
     // MARK: The picture
 
+    pub fn chief(&self) -> &chief::Chief { &self.chief }
+
+    pub fn chief_picture(&self) -> chief::Picture { self.picture().into() }
+
     pub fn snapshot(&self) -> Snapshot {
+        Snapshot { chief: self.chief.view(), ..self.picture() }
+    }
+
+    fn picture(&self) -> Snapshot {
         let live = self.live.lock().unwrap();
         let mut saved = self.saved.lock().unwrap();
         let used = saved.used_today().clone();
+        let (summary_dollars_today, summary_dollars_this_month) = saved.summary_cost(&jiff::Zoned::now().date().to_string());
         let config = self.config.read().unwrap();
         let chats: HashSet<&ThreadRef> = saved.chats.values().map(|c| &c.at).collect();
         let mut projects = group_projects(&live, &saved.moved);
@@ -559,20 +592,25 @@ impl Hub {
         }).take(60).collect();
 
         Snapshot {
-            version: 1, at: live.at, hub: live.environments.first().map(|e| e.1.clone()).unwrap_or_default(),
+            chief: Value::Null, version: 1, at: live.at, hub: live.environments.first().map(|e| e.1.clone()).unwrap_or_default(),
             problem: live.problem.clone(), needs, projects, updates, machines,
             layer: live.layer.clone(), agents: live.agents.clone(), library: library(),
             busy: live.busy.clone(), failed: live.failed.clone(),
-            settings: Settings { chat_agent: Some(config.chat_agent.clone()), summary_agent: config.summary_agent.clone(), auto_summaries: config.auto_summaries, summaries_today: used.summaries, summary_limit: config.summary_limit, tokens_today: used.tokens },
+            settings: Settings { chat_agent: Some(config.chat_agent.clone()), summary_agent: config.summary_agent.clone(), auto_summaries: config.auto_summaries, summaries_today: used.summaries, summary_limit: config.summary_limit, tokens_today: used.tokens, summary_dollars_today, summary_dollars_this_month },
         }
     }
 
     pub fn change_settings(&self, new: Settings) -> Result<(), String> {
-        let mut config = self.config.write().unwrap();
+        let root = store::home();
+        let lock = store::lock_file(&root, "config.lock")?;
+        lock.lock().map_err(|_| "Could not lock the Board settings")?;
+        let mut config: Config = store::read_in(&root, "config.json")?;
         if let Some(agent) = new.chat_agent { config.chat_agent = agent; }
         if ["claude", "codex", "antigravity"].contains(&new.summary_agent.as_str()) { config.summary_agent = new.summary_agent; }
         config.auto_summaries = new.auto_summaries;
-        store::save("config.json", &*config)
+        store::save_in(&root, "config.json", &config)?;
+        *self.config.write().unwrap() = config;
+        Ok(())
     }
 
     // MARK: Chats
@@ -623,9 +661,27 @@ impl Hub {
     }
 
     pub fn send(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), String> {
-        let message = message.trim();
-        if message.is_empty() { return Err("The message is empty".into()); }
-        self.call(&at.environment, "t3_thread_send", json!({ "threadId": at.thread, "message": message, "mode": "auto", "clientRequestId": request }))?;
+        self.send_exact(at, message.trim(), request, true).map_err(Into::into)
+    }
+
+    pub fn send_chief(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), chief::Delivery> {
+        let available = self.live.lock().unwrap().threads.get(&at.environment).is_some_and(|threads| threads.iter().any(|thread|
+            thread["threadId"] == at.thread.as_str() && thread["parentThreadId"].is_null()
+                && thread["archivedAt"].is_null() && thread["archived"] != true && thread["deletedAt"].is_null()));
+        if !available { return Err(chief::Delivery::NotSent("The suggested session is no longer available".into())); }
+        self.send_exact(at, message, request, false).map_err(|error| match error {
+            t3::Error::Other(ref message) if message == "HTTP 404 from T3 Code" =>
+                chief::Delivery::NotSent("T3 Code forgot its connection. Try approving again.".into()),
+            _ => chief::Delivery::Uncertain,
+        })
+    }
+
+    fn send_exact(&self, at: &ThreadRef, message: &str, request: &str, retry: bool) -> Result<(), t3::Error> {
+        if message.trim().is_empty() { return Err(t3::Error::Other("The message is empty".into())); }
+        let mut args = json!({ "threadId": at.thread, "message": message, "mode": "auto", "clientRequestId": request });
+        if !at.environment.is_empty() { args["environmentId"] = at.environment.clone().into(); }
+        if retry { self.t3.call("t3_thread_send", args)?; }
+        else { self.t3.call_once("t3_thread_send", args)?; }
         Ok(())
     }
 
@@ -683,7 +739,7 @@ impl Hub {
     }
 
     fn project(&self, id: &str) -> Result<Project, String> {
-        self.snapshot().projects.into_iter().find(|p| p.id == id).ok_or_else(|| "No such project".into())
+        self.picture().projects.into_iter().find(|p| p.id == id).ok_or_else(|| "No such project".into())
     }
 
     // MARK: Summaries
@@ -737,7 +793,10 @@ impl Hub {
             for t in &known {
                 material.push_str(&format!("- id {} | {} | {}{}\n", t.id, t.state, t.title, if t.mine { " (added by the owner, keep the wording)" } else { "" }));
             }
-            let (mut reading, tokens) = agents::summarise(&agent, &project.name, &material)?;
+            let (mut reading, tokens) = agents::summarise(&agent, &project.name, &material, |cost| {
+                let day = jiff::Zoned::now().date().to_string();
+                hub.keep(|saved| saved.count_summary_cost(&day, cost));
+            })?;
             for task in &mut reading.tasks { task.thread = task.n.checked_sub(1).and_then(|n| threads.get(n)).cloned(); }
             let sessions = reading.sessions.into_iter().filter_map(|s| Some((threads.get(s.n.checked_sub(1)?)?.thread.clone(), s.about))).collect();
             let summary = Summary { at: now_ms(), agent: agent.clone(), line: reading.line, status: reading.status, goal: reading.goal, sessions, seen };
@@ -760,6 +819,25 @@ impl Hub {
         let mut result = Ok(());
         self.keep(|saved| result = tasks::change(saved.tasks.entry(project.into()).or_default(), action, id, value, now_ms()));
         result
+    }
+
+    pub fn add_chief_task(&self, project: &str, id: &str, title: &str) -> Result<(), chief::Delivery> {
+        self.project(project).map_err(chief::Delivery::NotSent)?;
+        let mut saved = self.saved.lock().unwrap();
+        let prior = saved.tasks.get(project).cloned();
+        tasks::change(saved.tasks.entry(project.into()).or_default(), "add", id, title, now_ms()).map_err(chief::Delivery::NotSent)?;
+        if store::save("board.json", &*saved).is_err() {
+            // A rename can succeed before its directory sync fails. Check the file
+            // before treating a save error as proof that nothing was written.
+            let current: Saved = store::read_in(&store::home(), "board.json").map_err(|_| chief::Delivery::Uncertain)?;
+            if current.tasks.get(project).is_some_and(|list| list.iter().any(|t| t.id == id)) {
+                return Err(chief::Delivery::Uncertain);
+            }
+            if let Some(list) = prior { saved.tasks.insert(project.into(), list); }
+            else { saved.tasks.remove(project); }
+            return Err(chief::Delivery::NotSent("The task could not be saved. Try approving again.".into()));
+        }
+        Ok(())
     }
 
     pub fn read_design(self: &Arc<Self>, id: &str) -> Result<(), String> {
@@ -791,7 +869,7 @@ impl Hub {
         if self.live.lock().unwrap().busy.iter().any(|b| b.starts_with("summary:")) { return; }
         let now = now_ms();
         let tried = self.tried.lock().unwrap().clone();
-        let due = self.snapshot().projects.into_iter().filter(|p| p.state != "quiet" && !p.sessions.is_empty()).filter(|p| {
+        let due = self.picture().projects.into_iter().filter(|p| p.state != "quiet" && !p.sessions.is_empty()).filter(|p| {
             if rests(tried.get(&p.id).copied(), p.summary.as_ref().map(|s| s.at), now) { return false; }
             let wait = if p.state == "running" { 30 } else { 10 } * 60 * 1000;
             p.summary.as_ref().is_none_or(|s| s.line.is_empty() || s.at + wait < now && s.at < p.updated_at)
@@ -807,7 +885,7 @@ impl Hub {
     pub fn new_project(self: &Arc<Self>, new: NewProject) -> Result<(), String> {
         if starter::slug(&new.name).is_empty() { return Err("Give the project a name with letters or numbers".into()); }
         if new.request.is_empty() { return Err("The request has no id".into()); }
-        if self.snapshot().projects.iter().any(|p| p.name.eq_ignore_ascii_case(new.name.trim())) { return Err("A project with this name already exists".into()); }
+        if self.picture().projects.iter().any(|p| p.name.eq_ignore_ascii_case(new.name.trim())) { return Err("A project with this name already exists".into()); }
         let own = self.places().first().map(|p| p.0.clone()).ok_or("T3 Code is not connected")?;
         if self.saved.lock().unwrap().requests.contains_key(&new.request) { return Ok(()); }
         self.keep(|saved| {
@@ -1057,6 +1135,19 @@ How to work:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_summary_cost_is_counted_by_day_and_month() {
+        let mut saved = Saved::default();
+        saved.count_summary_cost("2026-02-14", 0.125);
+        saved.count_summary_cost("2026-02-16", 0.50);
+        saved.count_summary_cost("2026-02-16", 0.25);
+        assert_eq!(saved.summary_cost("2026-02-16"), (0.75, 0.875));
+        let mut saved: Saved = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+        saved.count_summary_cost("2026-03-01", 0.25);
+        assert_eq!(saved.summary_cost("2026-03-01"), (0.25, 0.25));
+        assert_eq!(saved.summary_costs.len(), 1);
+    }
 
     #[test]
     fn first_words_reads_like_a_sentence() {

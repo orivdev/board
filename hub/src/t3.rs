@@ -47,6 +47,15 @@ impl T3 {
 
     /// Calls one T3 Code tool and returns its result as data.
     pub fn call(&self, tool: &str, arguments: Value) -> Result<Value, Error> {
+        self.call_tool(tool, arguments, true)
+    }
+
+    /// An uncertain delivery remains uncertain, even after a session or HTTP error.
+    pub fn call_once(&self, tool: &str, arguments: Value) -> Result<Value, Error> {
+        self.call_tool(tool, arguments, false)
+    }
+
+    fn call_tool(&self, tool: &str, arguments: Value, retry: bool) -> Result<Value, Error> {
         if self.access.token.is_empty() {
             return Err(Error::NotConnected);
         }
@@ -54,12 +63,17 @@ impl T3 {
             self.open()?;
         }
         let params = json!({ "name": tool, "arguments": arguments });
-        let reply = match self.post("tools/call", &params, Some(2)) {
+        let reply = match self.post("tools/call", &params, Some(2), retry) {
+            Err(Error::Other(text)) if !retry && text == "HTTP 404 from T3 Code" => {
+                // The next owner-approved attempt must initialize a fresh session.
+                *self.session.lock().unwrap() = None;
+                return Err(Error::Other(text));
+            }
             // The server restarted and forgot our session: open a new one, once. The request never
             // reached a tool, so sending it again is safe.
-            Err(Error::Other(text)) if text.starts_with("HTTP 404") => {
+            Err(Error::Other(text)) if retry && text.starts_with("HTTP 404") => {
                 self.open()?;
-                self.post("tools/call", &params, Some(2))?
+                self.post("tools/call", &params, Some(2), retry)?
             }
             other => other?,
         };
@@ -73,16 +87,17 @@ impl T3 {
             &json!({ "protocolVersion": "2025-06-18", "capabilities": {},
                      "clientInfo": { "name": "oriv-board", "version": env!("CARGO_PKG_VERSION") } }),
             Some(1),
+            true,
         )?;
         let mut session = self.session.lock().unwrap();
         if session.is_none() {
             *session = Some(String::new());
         }
         drop(session);
-        self.post("notifications/initialized", &json!({}), None).map(|_| ())
+        self.post("notifications/initialized", &json!({}), None, true).map(|_| ())
     }
 
-    fn post(&self, method: &str, params: &Value, id: Option<u32>) -> Result<Value, Error> {
+    fn post(&self, method: &str, params: &Value, id: Option<u32>, redirects: bool) -> Result<Value, Error> {
         let mut body = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         if let Some(id) = id {
             body["id"] = id.into();
@@ -97,6 +112,7 @@ impl T3 {
         if let Some(session) = session {
             request = request.header("Mcp-Session-Id", session);
         }
+        if !redirects { request = request.config().max_redirects(0).build(); }
         let mut reply = request
             .send(body.to_string())
             .map_err(|e| Error::Other(format!("T3 Code did not answer ({e})")))?;
@@ -113,7 +129,7 @@ impl T3 {
             .limit(40 * 1024 * 1024)
             .read_to_string()
             .map_err(|e| Error::Other(e.to_string()))?;
-        if status >= 400 {
+        if status >= 400 || (!redirects && (300..400).contains(&status)) {
             return Err(Error::Other(format!("HTTP {status} from T3 Code")));
         }
         Ok(if id.is_some() { parse_reply(&text) } else { Value::Null })

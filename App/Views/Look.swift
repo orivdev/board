@@ -134,6 +134,12 @@ extension View {
     }
 }
 
+#if DEBUG && os(macOS)
+extension EnvironmentValues {
+    @Entry var offscreenBoardPicture = false
+}
+#endif
+
 /// A scrolling screen. The title is part of the content, so it reads as a sentence and not as a label.
 struct Screen<Content: View>: View {
     var title: String
@@ -147,28 +153,45 @@ struct Screen<Content: View>: View {
     @ViewBuilder var content: Content
     @State private var height: CGFloat = 0
 
+    #if DEBUG && os(macOS)
+    @Environment(\.offscreenBoardPicture) private var offscreen
+    #endif
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Look.gap) {
-                if !title.isEmpty {
-                    VStack(alignment: .leading, spacing: OrivSpacing.small) {
-                        Text(title).font(Look.title).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
-                        if let lede, !lede.isEmpty { Text(lede).font(.body).foregroundStyle(Look.ink2).frame(maxWidth: 620, alignment: .leading) }
-                    }
-                    .padding(.horizontal, OrivSpacing.xs)
-                }
-                content
-            }
-            .frame(maxWidth: width, alignment: .leading)
-            .frame(maxWidth: 1080, alignment: centered ? .center : .leading)
-            .padding(.horizontal, OrivSpacing.large).padding(.vertical, OrivSpacing.large)
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: centered ? height : nil)
+        #if DEBUG && os(macOS)
+        if offscreen {
+            contents.frame(maxHeight: .infinity, alignment: .top).background { Backdrop(tint: tint) }
+        } else {
+            scrolling
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: { height = $0 }
-        .scrollContentBackground(.hidden)
-        .background { Backdrop(tint: tint) }
-        .scrollEdgeEffectStyle(.soft, for: .bottom).scrollEdgeEffectStyle(barred ? .hard : .soft, for: .top)
+        #else
+        scrolling
+        #endif
+    }
+
+    private var contents: some View {
+        VStack(alignment: .leading, spacing: Look.gap) {
+            if !title.isEmpty {
+                VStack(alignment: .leading, spacing: OrivSpacing.small) {
+                    Text(title).font(Look.title).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+                    if let lede, !lede.isEmpty { Text(lede).font(.body).foregroundStyle(Look.ink2).frame(maxWidth: 620, alignment: .leading) }
+                }
+                .padding(.horizontal, OrivSpacing.xs)
+            }
+            content
+        }
+        .frame(maxWidth: width, alignment: .leading)
+        .frame(maxWidth: 1080, alignment: centered ? .center : .leading)
+        .padding(.horizontal, OrivSpacing.large).padding(.vertical, OrivSpacing.large)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var scrolling: some View {
+        ScrollView { contents.frame(minHeight: centered ? height : nil) }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: { height = $0 }
+            .scrollContentBackground(.hidden)
+            .background { Backdrop(tint: tint) }
+            .scrollEdgeEffectStyle(.soft, for: .bottom).scrollEdgeEffectStyle(barred ? .hard : .soft, for: .top)
     }
 }
 

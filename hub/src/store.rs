@@ -1,7 +1,7 @@
 //! Files under `~/.oriv-board`. Everything is readable by this user only.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs, io::Write, path::PathBuf};
+use std::{fs, io::Write, path::{Path, PathBuf}};
 
 pub fn home() -> PathBuf {
     std::env::var_os("ORIV_BOARD_HOME").map_or_else(
@@ -22,28 +22,77 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
     }
 }
 
-/// Writes to a temporary file first, so a crash never leaves half a file.
+/// A missing file starts fresh. An unreadable ledger must stop a new charge or send.
+pub fn read_in<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T, String> {
+    match fs::read(dir.join(name)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| format!("Could not read {name}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(_) => Err(format!("Could not read {name}")),
+    }
+}
+
 pub fn save<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
-    let dir = home();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let temp = dir.join(format!(".{name}.{}", crate::random_hex(4)));
+    save_in(&home(), name, value)
+}
+
+pub fn save_in<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
+    write(dir, name, &serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
+}
+
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Replace the file atomically and make the rename durable before sending anything.
+pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    private_dir(dir).map_err(|e| e.to_string())?;
+    let temp = dir.join(format!(".{name}.{}", crate::random_hex(8)));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    let result = options
-        .open(&temp)
-        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| fs::rename(&temp, dir.join(name)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    let result = options.open(&temp)
+        .and_then(|mut f| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, dir.join(name)))
+        .and_then(|()| fs::File::open(dir)?.sync_all());
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result.map_err(|_| format!("Could not write {name}"))
+}
+
+pub fn lock_file(dir: &Path, name: &str) -> Result<fs::File, String> {
+    private_dir(dir).map_err(|_| "Could not create the Board folder")?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).read(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    result.map_err(|e| e.to_string())
+    options.open(dir.join(name)).map_err(|_| format!("Could not open {name}"))
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -59,6 +108,7 @@ pub struct Config {
     pub summary_limit: u32,
     /// Path of the `oriv-layer` program; empty finds it in the usual places.
     pub oriv_layer: String,
+    pub chief: crate::chief::Settings,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -77,6 +127,7 @@ impl Default for Config {
             auto_summaries: false,
             summary_limit: 80,
             oriv_layer: String::new(),
+            chief: Default::default(),
         }
     }
 }

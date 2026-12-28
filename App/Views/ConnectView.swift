@@ -98,6 +98,10 @@ struct SettingsView: View {
                 Section {
                     Picker("Summaries are written by", selection: $settings.summaryAgent) { ForEach(["claude", "codex", "antigravity"], id: \.self) { Text(agentName($0)).tag($0) } }
                     Toggle("Keep summaries up to date", isOn: $settings.autoSummaries)
+                    if let today = model.board.settings.summaryDollarsToday, let month = model.board.settings.summaryDollarsThisMonth {
+                        LabeledContent("Claude summary cost", value: "\(chiefCost(today)) today · \(chiefCost(month)) this month")
+                        Text("Project summaries are outside the Chief’s limits.").font(.subheadline).foregroundStyle(Look.ink3)
+                    }
                 } header: { Text("Summaries") } footer: { Text("When this is on, the Board reads a working project every half hour, and any project soon after it finishes something. Each summary uses a little of that agent's allowance. Today: \(model.board.settings.summariesToday) of at most \(model.board.settings.summaryLimit)\(model.board.settings.tokensToday > 0 ? ", about \(Int(model.board.settings.tokensToday / 1000)) thousand tokens" : "").") }
                 #if os(iOS)
                 Section { Toggle("Ask for Face ID", isOn: $lock) } footer: { Text("Oriv Board can start work on your machines, so it locks when you leave it.") }
@@ -124,6 +128,11 @@ struct SettingsView: View {
                         }
                     }
                 } header: { Text("Devices") } footer: { if code != nil { Text("Open Oriv Board on the other device and enter this code. It works once, for 10 minutes.") } }
+                if model.board.chief != nil {
+                    Section {
+                        NavigationLink("Chief of staff") { ChiefSettingsView() }
+                    }
+                }
                 Section("Board") {
                     LabeledContent("Runs on", value: model.board.hub)
                     LabeledContent("Address", value: model.address)
@@ -160,6 +169,8 @@ struct AppLock<Content: View>: View {
 
     var body: some View {
         content
+            .allowsHitTesting((!lock || open) && phase == .active)
+            .accessibilityHidden((lock && !open) || phase != .active)
             .overlay {
                 if lock && !open {
                     VStack(spacing: OrivSpacing.large) {

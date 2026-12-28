@@ -1,5 +1,6 @@
 mod agents;
 mod api;
+mod chief;
 mod connect;
 mod github;
 mod hub;
@@ -21,6 +22,9 @@ USAGE:
   oriv-board decisions           Print your usual choices, for people and agents to read
   oriv-board devices             List paired devices
   oriv-board forget <name>       Remove a paired device
+  oriv-board key                 Store a Claude API key
+  oriv-board brief               Run and print today's Chief brief
+  oriv-board learn               Choose local history to review
   oriv-board --version
 
 Files live in ~/.oriv-board. Settings go in ~/.oriv-board/config.json.";
@@ -28,9 +32,14 @@ Files live in ~/.oriv-board. Settings go in ~/.oriv-board/config.json.";
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    if words == ["__chief-worker"] {
+        agents::chief_worker();
+        return;
+    }
     let result = match words.as_slice() {
         ["connect", address] => connect::run(address),
         ["serve"] => api::serve(&Arc::new(hub::Hub::new())),
+        [command @ ("key" | "brief" | "learn")] => chief::cli::run(command),
         ["pair"] => api::new_code().map(|code| println!("{code}\n\nEnter this code in Oriv Board. It works once, for 10 minutes.")),
         ["decisions"] => {
             println!("{}", starter::library_text(&hub::library()));

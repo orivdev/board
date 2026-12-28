@@ -35,9 +35,38 @@ To keep track, the Board only reads. It asks one kind of thing at a time, waits 
 
 An app counts as open for two minutes after it last asked for something. The Mac app asks only while its window can be seen and someone used that Mac in the last three minutes, so a Mac that passes messages on for an iPhone doesn't keep the Board busy. Opening one refreshes everything at once. T3 Code already keeps a plain description of each command an agent runs, so the live step costs no AI.
 
-Summaries and tasks are the only part that uses an AI. The agent you choose reads the last messages of up to six sessions and answers with one line, a status, a goal and tasks. A working project gets a new one at most every 30 minutes, and others 10 minutes after they change. Nothing is written when nothing was said. `summary_limit` in `config.json` caps a day at 80.
+Project summaries and automatically read tasks use AI. The agent you choose reads the last messages of up to six sessions and answers with one line, a status, a goal and tasks. A working project gets a new one at most every 30 minutes, and others 10 minutes after they change. Nothing is written when nothing was said. `summary_limit` in `config.json` caps a day at 80.
 
 Your own changes to a task win over what an agent reads later, and a task you remove does not come back for two weeks. Finished tasks stay for a week. `day.json` holds the times agents worked.
+
+## Chief of staff
+
+The hub can watch all Board projects for work that stalled, questions that still need you, failures, releases and machine or site trouble. A watcher records changes about once a minute without AI. Site checks run separately. It takes two failed checks at least five minutes apart to mark a site down. The checker uses public addresses and reports whether the configured address responds. It does not follow redirects or test what a visitor can do on the site.
+
+The Chief is off by default. Open it from the Mac sidebar or from Today on iPhone. Turn it on in the app, through the paired-device API, or with `chief.on` in `config.json`. Its local-time defaults are an 08:00 brief, reviews at 11:00, 15:00 and 20:00 when things have changed, and quiet hours from 22:30 to 07:00. Ask now and owner-started history reviews can run in quiet hours. A missed brief can run later the same day. A failed brief can retry once after the rest period. A written brief closes that local date. The hub keeps a small project picture for the local brief and collects ordinary events for ten minutes before checking them. Ask accepts a single line of up to 1,500 characters, with a limit of 3,200 JSON-encoded bytes. The hub checks the question again before a paid run and closes unsafe or oversized questions without sending or displaying them.
+
+The hub starts one Chief Claude Code run at a time. Project summaries share the configured key, have their own cost totals in Settings, and run outside the Chief’s limits. Private runs have no tools. A site review gets only WebSearch and WebFetch, and its only Board input is the site's public address and the public description you entered. Findings are treated as untrusted evidence in a later private run. The role in `roles/chief.md` is yours to edit. The hub passes Claude Code an explicit tool list, and relies on the installed CLI to enforce it. Managed settings still apply on that machine. Brain entries live in Markdown under `brain/`, with project filenames derived from the project ID and diary files named by date.
+
+Each suggestion and note carries a revision for the contents the owner reviewed. Clients send it with approval, decline, keep, edit or removal. A stale revision is refused and the app reads the latest item. Keep all submits the revisions captured when the owner opened its confirmation. Chief writes return an explicit done, refused or unclear outcome, and the app keeps unclear request IDs for retries.
+
+The hub records the budget before it starts Claude and charges the full reservation if the cost is unknown. Defaults are 20 runs and $2 a day, with up to $0.60 per run. Recorded usage comes from Claude or the reservation. A history review shows a separate budget ceiling and an estimate based on its size and previously reported learning costs. A signed-in plan can have its own limits, and the final cost depends on what Claude reports. The key set in the Mac app or by `oriv-board key` is kept in `claude.key` with mode 0600 and passed to Claude in its environment. The app sends key changes only over a direct Board connection. The iCloud client, relay and hub reject relayed key requests. Without that file, the hub uses Claude's sign-in and removes any inherited Anthropic API key from the child. This also applies to Claude summaries.
+
+Suggestions and candidate notes wait for you. Approving a message sends its displayed or edited text to the selected top-level session. Approving an idea adds your own next task. A confirmed delivery failure returns the suggestion to the queue. If delivery is uncertain, the Board keeps the approval and offers to open the chat so you can check what happened. The Board checks evidence IDs, projects, destinations and quoted history. It cannot establish that a model's claim follows from a citation. History filtering removes recognizable credentials and excludes known automated records. Logs can lack reliable markers for pasted text or unfamiliar secrets, so review the folders you choose. Only the selected and filtered interactive history is sent to Claude. History selection is available in the Mac app and local CLI.
+
+### Paired-device API
+
+The `chief` snapshot includes the brief, review queues, site health, usage, payer, next wake, the last ten answers and the latest learning result. Changes take a stable `request` ID. The same ID can be sent again to recover the result during the 90-day receipt window.
+
+| Route under `/v1/chief` | What it does |
+|---|---|
+| `GET /settings`, `PUT /settings` | Read or update settings. The API uses camelCase and the config file uses snake_case. |
+| `POST /ask` | Queue an optional question in `question`. |
+| `POST /suggestion` | Use `id` and `action` of `approve` or `decline`. Optionally supply edited `text` or a decline `reason`. |
+| `POST /note` | Use `id` and `action` of `keep`, `edit` or `remove`. Use `keep` to write the note to the brain. |
+| `GET /brain`, `POST /brain` | List entries with an optional `scope` query. Use `add`, `edit` or `remove` to change one entry. |
+| `GET /history/scan` | List local interactive history folders and message counts. |
+| `POST /history/estimate`, `POST /history/learn` | Estimate with `folders` and an optional dollar `cap`, then queue with the returned `estimateId`. |
+| `PUT /key`, `DELETE /key` | Set or remove the Claude key. |
 
 ## Oriv Layer
 
