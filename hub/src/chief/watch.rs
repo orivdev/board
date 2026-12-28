@@ -1,0 +1,189 @@
+//! Turns steady observations into one event per occurrence, without using an agent.
+
+use super::{DAY, Event, MINUTE, Picture, Settings, State, digest, micros, millis};
+use jiff::{Timestamp, Zoned, civil::{Date, DateTime, Time}};
+use std::collections::BTreeSet;
+
+const COLLECT: u64 = 10 * MINUTE;
+const BETWEEN: u64 = 20 * MINUTE;
+
+fn time(s: &str) -> Time { s.parse().unwrap_or_default() }
+
+pub(super) fn quiet(settings: &Settings, now: &Zoned) -> bool {
+    let [start, end] = settings.quiet.each_ref().map(|t| time(t));
+    if start <= end { (start..end).contains(&now.time()) }
+    else { now.time() >= start || now.time() < end }
+}
+
+fn local(date: Date, time: Time, zone: &jiff::tz::TimeZone) -> Option<u64> {
+    zone.to_zoned(DateTime::from_parts(date, time)).ok().map(|z| millis(&z))
+}
+
+/// Intersect each local day's awake interval with the gap since work. Epoch time
+/// counts actual hours when a day is shorter or longer at a clock change.
+fn stalled(settings: &Settings, since: u64, now: &Zoned) -> bool {
+    const THREE_HOURS: u64 = 180 * MINUTE;
+    let until = millis(now);
+    if until.saturating_sub(since) < THREE_HOURS { return false; }
+    let [start, end] = settings.quiet.each_ref().map(|t| time(t));
+    if start == end { return true; }
+    let zone = now.time_zone();
+    let mut date = now.date();
+    let mut awake = 0;
+    while let (Some(day), Ok(tomorrow)) = (local(date, Time::MIN, zone), date.tomorrow()) {
+        let (Some(start_at), Some(end_at), Some(next_day)) =
+            (local(date, start, zone), local(date, end, zone), local(tomorrow, Time::MIN, zone)) else { break };
+        let overlap = |a: u64, b: u64| b.min(until).saturating_sub(a.max(since));
+        awake += if start > end { overlap(end_at, start_at) }
+            else { overlap(day, start_at) + overlap(end_at, next_day) };
+        if awake >= THREE_HOURS { return true; }
+        if day <= since { break; }
+        let Ok(previous) = date.yesterday() else { break };
+        date = previous;
+    }
+    false
+}
+
+pub(super) fn signature(picture: &Picture) -> String {
+    let mut rows = Vec::new();
+    for p in &picture.projects {
+        rows.push(digest(&[&p.id, &p.state, &p.updated_at.to_string(), &p.name]));
+        if let Some(s) = &p.summary { rows.push(digest(&[&p.id, &s.goal, &s.status, &s.line])); }
+        for t in &p.tasks { rows.push(digest(&[&p.id, &t.id, &t.state, &t.title, &t.note])); }
+        for s in &p.shipped { rows.push(digest(&[&p.id, &s.url, &s.at.to_string()])); }
+    }
+    for n in &picture.needs { rows.push(digest(&[&n.id, &n.title, &n.detail])); }
+    for m in &picture.machines { rows.push(digest(&[&m.environment, &m.state])); }
+    rows.sort_unstable();
+    digest(&[&rows.concat()])
+}
+
+pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture, now: &Zoned) {
+    let at = millis(now);
+    let day = now.date().to_string();
+    state.events.retain(|e| !matches!(e.kind.as_str(), "brief" | "think") || e.key.starts_with(&format!("{}:{day}", e.kind)));
+    if !state.brief_days.contains(&day) && now.time() >= time(&settings.brief_at) {
+        state.event(format!("brief:{day}"), at, "brief", "", "Today's brief is due");
+    }
+    if picture.at == 0 { return; }
+    // Start from what is visible now. Old completed and failed work is context.
+    if state.enabled_at == 0 {
+        state.enabled_at = at;
+        state.last_picture = signature(picture);
+    }
+    let changed = state.last_picture != signature(picture)
+        || state.events.iter().any(|e| !matches!(e.kind.as_str(), "think" | "brief" | "ask"));
+    if changed && let Some(slot) = settings.think_at.iter().filter(|t| time(t) <= now.time()).max() {
+        state.event(format!("think:{day}:{slot}"), at, "think", "", "Scheduled review is due");
+    }
+    let mut present = BTreeSet::new();
+    for need in picture.needs.iter().filter(|n| matches!(n.kind.as_str(), "task" | "reply" | "question" | "connection")) {
+        let id = digest(&[&need.project, &need.id]);
+        present.insert(id.clone());
+        let dated = need_date(need, picture).filter(|&t| (state.enabled_at..=at).contains(&t)).unwrap_or(at);
+        let since = *state.needs_since.entry(id.clone()).or_insert(dated);
+        if at.saturating_sub(since) >= 240 * MINUTE {
+            state.event(format!("need:{id}:{since}"), at, "need", &need.project, &format!("Still needs you: {}. {}", need.title, need.detail));
+        }
+    }
+    state.needs_since.retain(|id, _| present.contains(id));
+
+    let mut eligible = BTreeSet::new();
+    for p in &picture.projects {
+        let observed_since = state.enabled_at;
+        for session in p.sessions.iter().filter(|s| s.state == "failed" && s.updated_at > observed_since) {
+            let id = digest(&[&session.at.environment, &session.at.thread, &session.updated_at.to_string()]);
+            state.event(format!("failed:{id}"), at, "failed", &p.id, &format!("Session failed: {}", session.title));
+        }
+        for release in p.shipped.iter().filter(|s| s.kind == "release" && s.at > observed_since) {
+            let version = if release.url.is_empty() { &release.title } else { &release.url };
+            let id = digest(&[&p.id, version, &release.at.to_string()]);
+            state.event(format!("release:{id}"), at, "release", &p.id, &format!("Release shipped: {}", release.title));
+        }
+        let active = p.sessions.iter().any(|s| s.state == "running");
+        let outstanding = p.tasks.iter().any(|t| matches!(t.state.as_str(), "doing" | "next"));
+        if active || outstanding || state.stalls.contains_key(&p.id) {
+            eligible.insert(p.id.clone());
+            let observed = state.stalls.entry(p.id.clone()).or_insert(at);
+            *observed = (*observed).max(p.updated_at);
+            if active { *observed = at; }
+            let since = *observed;
+            if !active && stalled(settings, since, now) {
+                state.event(format!("stall:{}:{since}", digest(&[&p.id])), at, "stalled", &p.id, "No session has worked for three hours outside quiet time");
+            }
+        }
+    }
+    state.stalls.retain(|id, _| eligible.contains(id));
+    for machine in &picture.machines {
+        let previous = state.machines.insert(machine.environment.clone(), machine.state.clone());
+        if previous.is_some_and(|p| p != machine.state) && matches!(machine.state.as_str(), "low" | "away") {
+            state.event(format!("machine:{}:{at}", digest(&[&machine.environment, &machine.state])),
+                at, "machine", "", &format!("{}: {}", machine.name, if machine.state == "away" { "not answering" } else { "low on space" }));
+        }
+    }
+}
+
+pub(super) enum Wake {
+    Ask,
+    Brief,
+    Think,
+    Check,
+}
+
+pub(super) fn due(settings: &Settings, state: &State, now: &Zoned, manual_brief: bool) -> Option<Wake> {
+    let at = millis(now);
+    if state.rest_until > at { return None; }
+    if !manual_brief && state.events.iter().any(|e| e.kind == "ask") { return Some(Wake::Ask); }
+    if quiet(settings, now) { return None; }
+    let day = now.date().to_string();
+    if !state.brief_days.contains(&day) && (manual_brief || now.time() >= time(&settings.brief_at)) {
+        return Some(Wake::Brief);
+    }
+    if manual_brief || state.last_run.saturating_add(BETWEEN) > at { return None; }
+    let settled = |e: &Event| e.at.saturating_add(COLLECT) <= at;
+    if state.events.iter().any(|e| e.kind == "think" && e.key.starts_with(&format!("think:{day}:")) && settled(e)) {
+        Some(Wake::Think)
+    } else if state.events.iter().any(|e| !matches!(e.kind.as_str(), "brief" | "think") && settled(e)) {
+        Some(Wake::Check)
+    } else { None }
+}
+
+pub(super) fn next_wake(settings: &Settings, state: &State, now: &Zoned) -> Option<u64> {
+    if !settings.on || settings.daily_runs == 0 || micros(settings.daily_dollars.min(settings.run_dollars)) == 0 { return None; }
+    let at = millis(now);
+    let day = now.date();
+    let tomorrow = day.tomorrow().ok()?;
+    let zone = now.time_zone();
+    let (slots, funds) = state.available(settings, &day.to_string());
+    let mut earliest = at.max(state.rest_until);
+    if slots == 0 || funds == 0 { earliest = earliest.max(local(tomorrow, Time::MIN, zone)?); }
+    if state.events.iter().any(|e| e.kind == "ask") { return Some(earliest); }
+    let brief_date = if state.brief_days.contains(&day.to_string()) { tomorrow } else { day };
+    let brief = local(brief_date, time(&settings.brief_at), zone)?;
+    let change = state.events.iter().filter(|e| !matches!(e.kind.as_str(), "brief" | "ask"))
+        .map(|e| e.at.saturating_add(COLLECT).max(state.last_run.saturating_add(BETWEEN))).min();
+    let next = brief.min(change.unwrap_or(u64::MAX)).max(earliest);
+    let next_z = Timestamp::from_millisecond(next.try_into().ok()?).ok()?.to_zoned(zone.clone());
+    if !quiet(settings, &next_z) { return Some(next); }
+    let [start, end] = settings.quiet.each_ref().map(|t| time(t));
+    let date = if start > end && next_z.time() >= start { next_z.date().tomorrow().ok()? } else { next_z.date() };
+    local(date, end, zone).map(|end| end.max(next))
+}
+
+pub(super) fn need_date(need: &crate::model::Need, picture: &Picture) -> Option<u64> {
+    let project = picture.project(&need.project)?;
+    let at = if let Some(id) = need.id.strip_prefix("task:") {
+        project.tasks.iter().find(|task| task.id == id)?.at
+    } else {
+        project.sessions.iter().find(|s| need.thread.as_ref() == Some(&s.at))?.updated_at
+    };
+    (at != 0).then_some(at)
+}
+
+pub(super) fn age(now: u64, since: u64) -> String {
+    if since == 0 { return "age unknown".into(); }
+    let mins = now.saturating_sub(since) / MINUTE;
+    if mins >= 24 * 60 { format!("{} days", mins / (DAY / MINUTE)) }
+    else if mins >= 60 { format!("{} hours", mins / 60) }
+    else { format!("{mins} minutes") }
+}

@@ -1,7 +1,7 @@
 //! Collects everything the apps show, and passes the user's messages on to T3 Code.
 
 use crate::{
-    agents, github, layer,
+    agents, chief, github, layer,
     model::{AgentChoice, ChatMessage, ChatView, Design, Fact, Layer, Library, Machine, ModelChoice, Need, NewProject, Place, Project, Pull, Session, Settings, Shipped, Snapshot, Summary, Task, ThreadRef, Update},
     now_ms, start_of_today, starter,
     store::{self, Agent, Config, T3Access},
@@ -26,6 +26,7 @@ const DIVIDER: &str = "\n\n--- The owner's message ---\n\n";
 
 pub struct Hub {
     config: RwLock<Config>,
+    chief: chief::Chief,
     access: T3Access,
     t3: T3,
     live: Mutex<Live>,
@@ -129,6 +130,7 @@ impl Hub {
         let access: T3Access = store::load("t3.json");
         Self {
             config: RwLock::new(store::load("config.json")),
+            chief: chief::Chief::new(store::home()),
             t3: T3::new(access.clone()),
             access,
             live: Mutex::new(Live { spans: store::load("day.json"), ..Default::default() }),
@@ -149,8 +151,9 @@ impl Hub {
     /// Starts the loops that keep the picture current. Each failure is shown, then tried again.
     ///
     /// The first number is the pause while an app is open, the second while nobody is looking.
-    /// Only the summaries use an agent; everything else just reads.
+    /// Collection stays separate from the Chief worker so a slow model cannot stop it.
     pub fn start(self: &Arc<Self>) {
+        self.chief.seed_role();
         self.every(6, 60, Self::read_layer);
         self.every(15, 60, |hub| {
             if hub.live.lock().unwrap().environments.is_empty() { hub.read_places(); }
@@ -168,6 +171,11 @@ impl Hub {
         });
         self.every(20, 60, |hub| {
             if hub.live.lock().unwrap().at > 0 { hub.refresh_summaries(); }
+        });
+        self.every(60, 60, |hub| { let _ = hub.chief.observe(&hub.chief_picture()); });
+        self.every(60, 60, |hub| { let _ = hub.chief.probe(); });
+        self.every(10, 10, |hub| {
+            if let Err(problem) = hub.chief.work() { hub.chief.report_problem(&problem); }
         });
     }
 
@@ -400,7 +408,7 @@ impl Hub {
         let name = self.places().first().map(|p| p.1.clone()).unwrap_or_default();
         let mut layer = layer::read(&configured, &name);
         if let Some(layer) = &mut layer {
-            let projects = self.snapshot().projects;
+            let projects = self.picture().projects;
             let folders = layer::folders(projects.iter().flat_map(|p| p.places.iter().map(|place| (p.name.as_str(), place.path.as_str()))));
             layer::name_projects(layer, &folders);
         }
@@ -425,10 +433,10 @@ impl Hub {
     fn read_github(&self) {
         let active = now_ms().saturating_sub(14 * DAY);
         let week = jiff::Timestamp::now().checked_sub(jiff::SignedDuration::from_hours(7 * 24)).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default();
-        let repos: Vec<String> = self.snapshot().projects.into_iter().filter(|p| !p.repo.is_empty() && (p.updated_at > active || !self.saved.lock().unwrap().stacks.contains_key(&p.repo))).map(|p| p.repo).collect();
+        let repos: Vec<String> = self.picture().projects.into_iter().filter(|p| !p.repo.is_empty() && (p.updated_at > active || !self.saved.lock().unwrap().stacks.contains_key(&p.repo))).map(|p| p.repo).collect();
         for repo in repos {
             // A project that hasn't moved is checked once an hour, a moving one every five minutes at most.
-            let moved = self.snapshot().projects.iter().find(|p| p.repo == repo).map(|p| if p.state == "running" { now_ms() } else { p.updated_at }).unwrap_or_default();
+            let moved = self.picture().projects.iter().find(|p| p.repo == repo).map(|p| if p.state == "running" { now_ms() } else { p.updated_at }).unwrap_or_default();
             let checked = self.live.lock().unwrap().checked.get(&repo).copied().unwrap_or_default();
             if checked + 3600 * 1000 > now_ms() && (moved < checked || checked + 5 * 60 * 1000 > now_ms()) { continue; }
             self.live.lock().unwrap().checked.insert(repo.clone(), now_ms());
@@ -457,7 +465,15 @@ impl Hub {
 
     // MARK: The picture
 
+    pub fn chief(&self) -> &chief::Chief { &self.chief }
+
+    pub fn chief_picture(&self) -> chief::Picture { self.picture().into() }
+
     pub fn snapshot(&self) -> Snapshot {
+        Snapshot { chief: self.chief.view(), ..self.picture() }
+    }
+
+    fn picture(&self) -> Snapshot {
         let live = self.live.lock().unwrap();
         let mut saved = self.saved.lock().unwrap();
         let used = saved.used_today().clone();
@@ -559,7 +575,7 @@ impl Hub {
         }).take(60).collect();
 
         Snapshot {
-            version: 1, at: live.at, hub: live.environments.first().map(|e| e.1.clone()).unwrap_or_default(),
+            chief: Value::Null, version: 1, at: live.at, hub: live.environments.first().map(|e| e.1.clone()).unwrap_or_default(),
             problem: live.problem.clone(), needs, projects, updates, machines,
             layer: live.layer.clone(), agents: live.agents.clone(), library: library(),
             busy: live.busy.clone(), failed: live.failed.clone(),
@@ -568,11 +584,16 @@ impl Hub {
     }
 
     pub fn change_settings(&self, new: Settings) -> Result<(), String> {
-        let mut config = self.config.write().unwrap();
+        let root = store::home();
+        let lock = store::lock_file(&root, "config.lock")?;
+        lock.lock().map_err(|_| "Could not lock the Board settings")?;
+        let mut config: Config = store::read_in(&root, "config.json")?;
         if let Some(agent) = new.chat_agent { config.chat_agent = agent; }
         if ["claude", "codex", "antigravity"].contains(&new.summary_agent.as_str()) { config.summary_agent = new.summary_agent; }
         config.auto_summaries = new.auto_summaries;
-        store::save("config.json", &*config)
+        store::save_in(&root, "config.json", &config)?;
+        *self.config.write().unwrap() = config;
+        Ok(())
     }
 
     // MARK: Chats
@@ -623,9 +644,23 @@ impl Hub {
     }
 
     pub fn send(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), String> {
-        let message = message.trim();
-        if message.is_empty() { return Err("The message is empty".into()); }
-        self.call(&at.environment, "t3_thread_send", json!({ "threadId": at.thread, "message": message, "mode": "auto", "clientRequestId": request }))?;
+        self.send_exact(at, message.trim(), request, true)
+    }
+
+    pub fn send_chief(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), String> {
+        let available = self.live.lock().unwrap().threads.get(&at.environment).is_some_and(|threads| threads.iter().any(|thread|
+            thread["threadId"] == at.thread.as_str() && thread["parentThreadId"].is_null()
+                && thread["archivedAt"].is_null() && thread["archived"] != true && thread["deletedAt"].is_null()));
+        if !available { return Err("The suggested session is no longer available".into()); }
+        self.send_exact(at, message, request, false)
+    }
+
+    fn send_exact(&self, at: &ThreadRef, message: &str, request: &str, retry: bool) -> Result<(), String> {
+        if message.trim().is_empty() { return Err("The message is empty".into()); }
+        let mut args = json!({ "threadId": at.thread, "message": message, "mode": "auto", "clientRequestId": request });
+        if !at.environment.is_empty() { args["environmentId"] = at.environment.clone().into(); }
+        if retry { self.t3.call("t3_thread_send", args)?; }
+        else { self.t3.call_once("t3_thread_send", args)?; }
         Ok(())
     }
 
@@ -683,7 +718,7 @@ impl Hub {
     }
 
     fn project(&self, id: &str) -> Result<Project, String> {
-        self.snapshot().projects.into_iter().find(|p| p.id == id).ok_or_else(|| "No such project".into())
+        self.picture().projects.into_iter().find(|p| p.id == id).ok_or_else(|| "No such project".into())
     }
 
     // MARK: Summaries
@@ -762,6 +797,19 @@ impl Hub {
         result
     }
 
+    pub fn add_chief_task(&self, project: &str, id: &str, title: &str) -> Result<(), String> {
+        self.project(project)?;
+        let mut saved = self.saved.lock().unwrap();
+        let prior = saved.tasks.get(project).cloned();
+        tasks::change(saved.tasks.entry(project.into()).or_default(), "add", id, title, now_ms())?;
+        if let Err(problem) = store::save("board.json", &*saved) {
+            if let Some(list) = prior { saved.tasks.insert(project.into(), list); }
+            else { saved.tasks.remove(project); }
+            return Err(problem);
+        }
+        Ok(())
+    }
+
     pub fn read_design(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let project = self.project(id)?;
         if project.repo.is_empty() { return Err("The Board reads design systems from GitHub, and this project isn't there".into()); }
@@ -791,7 +839,7 @@ impl Hub {
         if self.live.lock().unwrap().busy.iter().any(|b| b.starts_with("summary:")) { return; }
         let now = now_ms();
         let tried = self.tried.lock().unwrap().clone();
-        let due = self.snapshot().projects.into_iter().filter(|p| p.state != "quiet" && !p.sessions.is_empty()).filter(|p| {
+        let due = self.picture().projects.into_iter().filter(|p| p.state != "quiet" && !p.sessions.is_empty()).filter(|p| {
             if rests(tried.get(&p.id).copied(), p.summary.as_ref().map(|s| s.at), now) { return false; }
             let wait = if p.state == "running" { 30 } else { 10 } * 60 * 1000;
             p.summary.as_ref().is_none_or(|s| s.line.is_empty() || s.at + wait < now && s.at < p.updated_at)
@@ -807,7 +855,7 @@ impl Hub {
     pub fn new_project(self: &Arc<Self>, new: NewProject) -> Result<(), String> {
         if starter::slug(&new.name).is_empty() { return Err("Give the project a name with letters or numbers".into()); }
         if new.request.is_empty() { return Err("The request has no id".into()); }
-        if self.snapshot().projects.iter().any(|p| p.name.eq_ignore_ascii_case(new.name.trim())) { return Err("A project with this name already exists".into()); }
+        if self.picture().projects.iter().any(|p| p.name.eq_ignore_ascii_case(new.name.trim())) { return Err("A project with this name already exists".into()); }
         let own = self.places().first().map(|p| p.0.clone()).ok_or("T3 Code is not connected")?;
         if self.saved.lock().unwrap().requests.contains_key(&new.request) { return Ok(()); }
         self.keep(|saved| {

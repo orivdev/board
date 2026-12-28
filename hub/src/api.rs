@@ -148,6 +148,9 @@ fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) 
     fn data<T: Serialize>(value: Result<T, String>) -> Result<Value, String> {
         value.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
     }
+    if path.starts_with("/v1/chief/") {
+        return crate::chief::actions::route(hub, method, path, &get("scope"), if body.is_null() { json!({ "request": get("request") }) } else { body });
+    }
     let done = |result: Result<(), String>| result.map(|()| json!({ "ok": true }));
     Some(match (method, path) {
         (Method::Get, "/v1/snapshot") => data(Ok(hub.snapshot())),

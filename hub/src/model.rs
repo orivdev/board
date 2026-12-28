@@ -23,6 +23,7 @@ pub struct Snapshot {
     /// Board work that did not finish, by the same names, and why.
     pub failed: Vec<Fact>,
     pub settings: Settings,
+    pub chief: Value,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
