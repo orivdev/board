@@ -39,6 +39,9 @@ final class BoardModel {
     @ObservationIgnored var now: () -> Date = { .now }
     @ObservationIgnored private var storageDirectory = URL.applicationSupportDirectory
     @ObservationIgnored private var fixtureAddress: String?
+    #if DEBUG
+    @ObservationIgnored var sampleMode = false
+    #endif
     private var chiefRequests: ChiefRequests {
         ChiefRequests(file: storageDirectory.appending(path: "chief-requests.json"))
     }
@@ -59,6 +62,18 @@ final class BoardModel {
         }
         #endif
         #if DEBUG
+        if let state = Self.launchSampleState() {
+            let sample = SampleBoard.snapshot(state)
+            board = sample
+            fixtureAddress = SampleBoard.address
+            sampleMode = true
+            if state == .answers, let pending = SampleBoard.pendingAnswer(for: sample) {
+                pendingAnswers[pending.needId] = pending
+            }
+            phase = .ready
+            Look.share(board.projects.map(\.name))
+            return
+        }
         if let sample = ProcessInfo.processInfo.environment["ORIV_BOARD_SAMPLE"], let data = FileManager.default.contents(atPath: sample), let board = try? JSONDecoder().decode(Snapshot.self, from: data) {
             self.board = board
             phase = .ready
@@ -70,9 +85,11 @@ final class BoardModel {
     }
 
     #if DEBUG && os(macOS)
-    init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil) {
+    init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil, sampleAddress: String? = nil) {
         board = picture
         self.problem = problem
+        self.fixtureAddress = sampleAddress
+        self.sampleMode = sampleAddress != nil
         if let pendingAnswer { pendingAnswers[pendingAnswer.needId] = pendingAnswer }
         phase = .ready
         Look.share(board.projects.map(\.name))
@@ -90,6 +107,17 @@ final class BoardModel {
     func setSampleBoard(_ snapshot: Snapshot) {
         board = snapshot
         reconcilePendingAnswers()
+    }
+
+    private static func launchSampleState() -> SampleBoard.State? {
+        let args = ProcessInfo.processInfo.arguments
+        if let index = args.firstIndex(of: "-sample"), index + 1 < args.count {
+            return SampleBoard.State(rawValue: args[index + 1])
+        }
+        if let env = ProcessInfo.processInfo.environment["ORIV_BOARD_SAMPLE_STATE"] {
+            return SampleBoard.State(rawValue: env)
+        }
+        return nil
     }
     #endif
 
@@ -270,6 +298,13 @@ final class BoardModel {
     }
 
     func chiefRead<T: Decodable>(_ type: T.Type, _ path: String, query items: [String: String] = [:]) async throws -> T {
+        #if DEBUG
+        if sampleMode {
+            if type == ChiefConfiguration.self, let value = SampleBoard.chiefSettings as? T { return value }
+            if type == ChiefBrain.self, let value = SampleBoard.chiefBrain as? T { return value }
+            if type == ChiefHistory.self, let value = SampleBoard.chiefHistory as? T { return value }
+        }
+        #endif
         guard let link else { throw BoardError(text: "Not connected to the Board") }
         let path = items.isEmpty ? path : query(path, items)
         let data = try await link.call("GET", path, body: nil)
@@ -378,7 +413,7 @@ final class BoardModel {
     #if os(macOS)
     var canChangeClaudeKey: Bool {
         #if DEBUG
-        if ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES_CHIEF"] == "1" { return true }
+        if sampleMode || ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES_CHIEF"] == "1" { return true }
         #endif
         return (link as? DirectLink)?.relayed == false
     }
@@ -417,6 +452,9 @@ final class BoardModel {
     #endif
 
     func chat(_ target: ChatTarget) async throws -> ChatView {
+        #if DEBUG
+        if sampleMode { return SampleBoard.chat }
+        #endif
         guard let link else { throw BoardError(text: "Not connected to the Board") }
         let path = switch target {
         case .board(let id): query("/v1/chat", ["with": id])
@@ -543,6 +581,9 @@ final class BoardModel {
     }
 
     func devices() async throws -> [String] {
+        #if DEBUG
+        if sampleMode { return SampleBoard.devices }
+        #endif
         guard let link else { return [] }
         return try JSONDecoder().decode([String].self, from: try await link.call("GET", "/v1/devices", body: nil))
     }
