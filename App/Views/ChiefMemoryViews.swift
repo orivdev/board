@@ -33,7 +33,7 @@ struct ChiefStandaloneNoteCard: View {
                     if !note.from.isEmpty { Text(verbatim: plainNoteSource(note.from)).font(Look.small).foregroundStyle(Look.ink3) }
                 }
                 Text(verbatim: note.text).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
-                Text("Saves to What the Chief knows").font(Look.secondary).foregroundStyle(Look.ink3)
+                Text("\(note.kind.capitalized) · Saves to \(chiefScope(note.scope, model))").font(Look.secondary).foregroundStyle(Look.ink3)
             }
             if note.from.hasPrefix("history:") {
                 ForEach(Array(note.evidence.enumerated()), id: \.offset) { _, quote in
@@ -77,13 +77,14 @@ struct ChiefNotesGroup: View {
     @Environment(BoardModel.self) private var model
     var name: String
     var notes: [ChiefNote]
+    var showsCards = true
     @State private var confirming = false
     @State private var keeping = false
     @State private var shownNotes: [ChiefNote] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(notes) { ChiefStandaloneNoteCard(note: $0).focusCard() }
+            if showsCards { ForEach(notes) { ChiefStandaloneNoteCard(note: $0).focusCard() } }
             if notes.count > 1 {
                 Button("Keep all in \(name)") { shownNotes = notes; confirming = true }
                     .secondaryButton().disabled(keeping || !model.chiefEnabled)
@@ -266,6 +267,7 @@ struct ChiefBrainView: View {
 }
 
 private struct ChiefMemoryEditor: View {
+    @Environment(BoardModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     var title: String
     @State var text: String
@@ -298,12 +300,13 @@ private struct ChiefMemoryEditor: View {
                 Toggle("Set an end date", isOn: $hasEndDate)
                 if hasEndDate { DatePicker("Keep until", selection: $endDate, displayedComponents: .date) }
             }
+            .disabled(busy || !model.chiefEnabled)
             .formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
             .navigationTitle(title).toolbarTitleDisplayModeInline()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save", action: submit).disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Save", action: submit).disabled(busy || !model.chiefEnabled || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
@@ -314,13 +317,15 @@ private struct ChiefMemoryEditor: View {
     }
 
     private func submit() {
+        guard !busy, model.chiefEnabled else { return }
         busy = true; problem = nil
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withFullDate]
         let untilString = hasEndDate ? iso.string(from: endDate) : ""
+        let chosenKind = kind
         Task {
             defer { busy = false }
-            do { try await save(clean, kind, untilString); dismiss() }
+            do { try await save(clean, chosenKind, untilString); dismiss() }
             catch { problem = error.localizedDescription }
         }
     }

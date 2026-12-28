@@ -6,37 +6,13 @@ import SwiftUI
 @MainActor enum DebugPictures {
     private static func say(_ text: String) { FileHandle.standardOutput.write(Data((text + "\n").utf8)) }
 
-    static func run(_ model: BoardModel, name: String) async {
+    static func run(name: String) async {
         guard NSApplication.shared.activationPolicy() == .prohibited,
               !NSApplication.shared.windows.contains(where: \.isVisible) else {
             say("Pictures require background mode with no visible windows.")
             return
         }
-        let env = ProcessInfo.processInfo.environment
-        if env["ORIV_BOARD_PICTURES_SAMPLE"] == "1" {
-            await samplePictures(folder: URL.temporaryDirectory.appending(path: name))
-            return
-        }
-        await model.pairFromLaunch()
-        let folder = URL.temporaryDirectory.appending(path: name)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let first = model.board.projects.first { $0.summary != nil } ?? model.board.projects.first
-        let design = model.board.projects.first { $0.design != nil } ?? first
-        func place(_ spot: Spot) -> AnyView { AnyView(RootView(spot: spot)) }
-        var screens: [(String, AnyView)] = [
-            ("today", place(.today)), ("tasks", place(.tasks)), ("projects", place(.projects)), ("library", place(.library)),
-            ("machines", place(.machines)), ("chat", place(.chat)), ("new", AnyView(NewProjectView())),
-            ("connect", AnyView(ConnectView())), ("settings", AnyView(SettingsView())),
-        ]
-        if let first { screens.append(("project", place(.project(first.id)))) }
-        if let design { screens.append(("design", AnyView(NavigationStack { ProjectView(id: design.id, part: .design) }))) }
-        for (screenName, view) in screens {
-            for (look, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
-                let size = ["new", "settings"].contains(screenName) ? NSSize(width: 760, height: 760) : NSSize(width: 1280, height: 860)
-                await draw("\(screenName)-\(look)", view: AnyView(view.environment(model)), size: size, scheme: scheme, folder: folder)
-            }
-        }
-        say("PICTURES \(folder.path())")
+        await samplePictures(folder: URL.temporaryDirectory.appending(path: name))
     }
 
     private static func sampleModel(_ state: SampleBoard.State = .normal) -> BoardModel {

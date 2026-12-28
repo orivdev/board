@@ -2,6 +2,7 @@ import OrivDesign
 import SwiftUI
 
 struct TodayView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(BoardModel.self) private var model
     @State private var allNeeds: Bool
     @State private var screenWidth: CGFloat = 0
@@ -49,9 +50,9 @@ struct TodayView: View {
 
             if !needs.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(shownNeeds.enumerated()), id: \.element.id) { index, need in
+                    ForEach(Array(shownNeeds.enumerated()), id: \.element.identity) { index, need in
                         if index > 0 { Rectangle().fill(Look.line).frame(height: 0.5) }
-                        NeedRow(need: need).padding(.vertical, 15).frame(maxWidth: .infinity, alignment: .leading)
+                        NeedRow(need: need).id(BoardModel.answerKey(need)).padding(.vertical, 15).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if needs.count > cap {
                         let rest = needs.count - cap
@@ -65,7 +66,7 @@ struct TodayView: View {
                             }
                             Spacer(minLength: 8)
                             Button(allNeeds ? "Show fewer" : "Show all \(needs.count)") {
-                                withAnimation(.snappy) { allNeeds.toggle() }
+                                withAnimation(reduceMotion ? nil : .snappy) { allNeeds.toggle() }
                             }
                             .secondaryButton().controlSize(.regular)
                         }
@@ -197,8 +198,10 @@ struct Freshness: View {
 }
 
 struct NeedRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(BoardModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
     var need: Need
     var showsProject = true
     @State private var chosen: [String: Set<String>] = [:]
@@ -207,7 +210,8 @@ struct NeedRow: View {
     @State private var sending = false
     @State private var rowWidth: CGFloat = 0
 
-    private var wide: Bool { rowWidth >= 560 }
+    private var wide: Bool { rowWidth >= 560 && !typeSize.isAccessibilitySize }
+    private var key: String { BoardModel.answerKey(need) }
 
     private var badge: (String, Tag.Tone) {
         switch need.kind {
@@ -228,7 +232,10 @@ struct NeedRow: View {
             if need.kind == "machine" { machineRow } else { standardRow }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
-        .onChange(of: model.pendingAnswers[need.id] != nil) { _, active in
+        .onChange(of: need.questions) { _, _ in
+            chosen.removeAll(); typed.removeAll(); expandedQuick = false
+        }
+        .onChange(of: model.pendingAnswers[key] != nil) { _, active in
             if active { expandedQuick = false }
         }
     }
@@ -257,9 +264,9 @@ struct NeedRow: View {
     }
 
     private var standardRow: some View {
-        let pending = model.pendingAnswers[need.id]
+        let pending = model.pendingAnswers[key]
         let uncertain = model.isUncertainAnswer(need)
-        let problem = model.answerProblems[need.id]
+        let problem = model.answerProblems[key]
         let quick = need.quickQuestion
         let session = model.project(need.project)?.sessions.first { $0.at == need.thread }
         let inlineHeader = wide && (pending != nil || (quick != nil && !expandedQuick && !uncertain))
@@ -270,11 +277,21 @@ struct NeedRow: View {
             if let pending {
                 undoContent(pending)
             } else if uncertain {
-                uncertainContent(session: session)
+                uncertainContent()
             } else if let quick, !expandedQuick {
                 quickContent(quick)
             } else {
                 fullContent(session: session)
+            }
+
+            if need.kind == "question", let at = need.thread {
+                HStack {
+                    if (model.project(need.project)?.sessions.count ?? 0) > 1 {
+                        Text(session?.title ?? need.title).font(Look.small).foregroundStyle(Look.ink3)
+                    }
+                    NavigationLink("Open chat") { ChatScreen(target: .thread(at), title: session?.title ?? need.title) }
+                        .buttonStyle(.plain).font(Look.small.weight(.medium)).foregroundStyle(Look.brand)
+                }
             }
 
             if let problem, !problem.isEmpty {
@@ -283,14 +300,10 @@ struct NeedRow: View {
         }
     }
 
-    @ViewBuilder private func uncertainContent(session: Session?) -> some View {
+    @ViewBuilder private func uncertainContent() -> some View {
         let prompt = need.questions.first?.question ?? need.title
         Text(prompt).font(Look.name).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
         Text("This may already have been sent. Check the chat.").font(Look.secondary).foregroundStyle(Look.warn)
-        HStack(spacing: 10) {
-            if let session { NavigationLink("Open chat", value: session).secondaryButton() }
-            Button("Answer again") { model.retryUncertainAnswer(need) }.secondaryButton()
-        }
     }
 
     @ViewBuilder private func undoContent(_ pending: BoardModel.PendingAnswer) -> some View {
@@ -319,7 +332,7 @@ struct NeedRow: View {
                     Spacer(minLength: 12)
                     HStack(spacing: 8) {
                         pill
-                        if !pending.sending { Button("Undo") { model.undoQuickAnswer(need.id) }.secondaryButton() }
+                        if !pending.sending { Button("Undo") { model.undoQuickAnswer(key) }.secondaryButton() }
                     }
                     .fixedSize()
                 }
@@ -330,7 +343,7 @@ struct NeedRow: View {
                     HStack(spacing: 10) {
                         pill
                         Spacer(minLength: 8)
-                        if !pending.sending { Button("Undo") { model.undoQuickAnswer(need.id) }.secondaryButton() }
+                        if !pending.sending { Button("Undo") { model.undoQuickAnswer(key) }.secondaryButton() }
                     }
                 }
             }
@@ -340,8 +353,12 @@ struct NeedRow: View {
     @ViewBuilder private func quickContent(_ quick: (question: Question, options: [Question.Option])) -> some View {
         let writeLink = Group {
             if quick.question.allowCustomAnswer != false {
-                Button("Write an answer") { expandedQuick = true }
-                    .buttonStyle(.plain).font(Look.small).foregroundStyle(Look.ink3)
+                Button { expandedQuick = true } label: {
+                    Text("Write an answer")
+                        #if os(iOS)
+                        .frame(minHeight: 44).contentShape(.rect)
+                        #endif
+                }.buttonStyle(.plain).font(Look.small).foregroundStyle(Look.ink3)
             }
         }
         if wide {
@@ -357,7 +374,11 @@ struct NeedRow: View {
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 Text(quick.question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) { quickButtons(quick, fullWidth: true) }
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 10) { quickButtons(quick, fullWidth: true) }
+                } else {
+                    HStack(spacing: 10) { quickButtons(quick, fullWidth: true) }
+                }
                 writeLink
             }
         }
@@ -440,7 +461,7 @@ struct NeedRow: View {
 
     @ViewBuilder private func taskButtons(project: Project, item: WorkItem, session: Session?, fullWidth: Bool) -> some View {
         #if os(iOS)
-        Button { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } } label: {
+        Button { withAnimation(reduceMotion ? nil : .snappy) { model.change(project, "state", item, state: "done") } } label: {
             Text("Mark as done").frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 35)
         }
         .mainButton()
@@ -456,7 +477,7 @@ struct NeedRow: View {
             .secondaryButton()
         }
         #else
-        Button("Mark as done") { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } }.mainButton()
+        Button("Mark as done") { withAnimation(reduceMotion ? nil : .snappy) { model.change(project, "state", item, state: "done") } }.mainButton()
         if let session { NavigationLink("Open chat", value: session).secondaryButton().controlSize(.large) }
         else if showsProject { NavigationLink("Open project", value: Spot.project(project.id)).secondaryButton().controlSize(.large) }
         #endif
@@ -479,9 +500,10 @@ struct NeedRow: View {
 
     private var sendAnswerButton: some View {
         Button {
+            let shown = need, submitted = answers
             sending = true
             Task {
-                await model.submitAnswer(need, answers)
+                await model.submitAnswer(shown, submitted)
                 sending = false
             }
         } label: {
@@ -552,7 +574,8 @@ struct NeedRow: View {
     }
 
     private var sendRow: some View {
-        HStack(spacing: 10) {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
             sendAnswerButton
             if expandedQuick { Button("Back") { expandedQuick = false }.buttonStyle(.plain).foregroundStyle(Look.ink2) }
         }

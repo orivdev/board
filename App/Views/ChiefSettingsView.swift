@@ -3,6 +3,12 @@ import SwiftUI
 
 struct ChiefSettingsView: View {
     @Environment(BoardModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmingLeave = false
+    #if os(macOS)
+    @State private var openingHistory = false
+    @State private var showingHistory = false
+    #endif
     @State var sample: ChiefConfiguration?
     @State private var draft = ChiefConfiguration()
     @State private var savedDraft = ChiefConfiguration()
@@ -22,9 +28,22 @@ struct ChiefSettingsView: View {
 
     struct SiteEdit: Identifiable { var id = UUID(); var index: Int?; var site: ChiefSite }
 
+    private var dirty: Bool { loaded && draft.schedule != savedDraft.schedule }
+    private var canSave: Bool {
+        loaded && !sending && (0...1_000).contains(draft.dailyRuns) &&
+            (0...1_000).contains(draft.dailyDollars) && (0...1_000).contains(draft.runDollars)
+    }
+
+    private func goBack() {
+        #if os(macOS)
+        openingHistory = false
+        #endif
+        if dirty { confirmingLeave = true } else { dismiss() }
+    }
+
     var body: some View {
         if let chief = model.board.chief {
-            Screen(title: "Chief settings", backTitle: "Chief of staff") {
+            Screen(title: "Chief settings", backTitle: "Chief of staff", onBack: goBack) {
                 if let problem {
                     AlertBanner(text: problem)
                     if !loaded { Button("Try again") { Task { await load() } }.secondaryButton() }
@@ -44,13 +63,32 @@ struct ChiefSettingsView: View {
                 }
             } trailing: {
                 #if os(macOS)
-                Button("Save", action: save).mainButton().disabled(sending || !loaded)
+                Button("Save", action: save).mainButton().disabled(!canSave)
                 #endif
             }
             #if os(iOS)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(sending || !loaded) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(!canSave) } }
             #endif
             .task { await load() }
+            .onChange(of: dirty, initial: true) { _, dirty in model.chiefSettingsDirty = dirty }
+            .onDisappear { model.chiefSettingsDirty = false }
+            .navigationBarBackButtonHidden(dirty)
+            .confirmationDialog("Discard unsaved Chief settings?", isPresented: $confirmingLeave, titleVisibility: .visible) {
+                Button("Discard changes", role: .destructive) {
+                    model.chiefSettingsDirty = false
+                    #if os(macOS)
+                    if openingHistory {
+                        draft = savedDraft
+                        showingHistory = true
+                        return
+                    }
+                    #endif
+                    dismiss()
+                }
+            }
+            #if os(macOS)
+            .navigationDestination(isPresented: $showingHistory) { ChiefHistoryView() }
+            #endif
             .sheet(item: $editingSite) { edit in
                 ChiefSiteEditor(site: edit.site, editing: edit.index != nil) { value in
                     if let index = edit.index {
@@ -92,6 +130,7 @@ struct ChiefSettingsView: View {
                         Spacer()
                         Button("Add time", systemImage: "plus") { draft.thinkAt.append("15:00") }
                             .buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.brand)
+                            .disabled(draft.thinkAt.count >= 24)
                     }
                     ForEach(draft.thinkAt.indices, id: \.self) { index in
                         HStack {
@@ -113,7 +152,7 @@ struct ChiefSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 OpenList(rowPadding: 8) {
                     LabeledRow("Checks per day") {
-                        Stepper(value: $draft.dailyRuns, in: 1...50) {
+                        Stepper(value: $draft.dailyRuns, in: 0...1_000) {
                             Text("\(draft.dailyRuns)").font(Look.secondary).monospacedDigit().foregroundStyle(Look.ink2)
                         }
                         .fixedSize()
@@ -142,7 +181,7 @@ struct ChiefSettingsView: View {
                 editingSite = SiteEdit(site: site)
             }
             .buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.brand)
-            .disabled(!loaded || sending || model.board.projects.isEmpty)
+            .disabled(!loaded || sending || model.board.projects.isEmpty || draft.sites.count >= 20)
         }
     }
 
@@ -150,7 +189,10 @@ struct ChiefSettingsView: View {
     private func learningSection(_ chief: ChiefSnapshot) -> some View {
         OpenSection("Learning") {
             OpenList(rowPadding: 9) {
-                NavigationLink(value: Spot.chiefHistory) {
+                Button {
+                    if dirty { openingHistory = true; confirmingLeave = true }
+                    else { showingHistory = true }
+                } label: {
                     LabeledRow("Learn from history", note: "Read past sessions to draft preferences and lessons") { Chevron() }
                         .contentShape(.rect)
                 }
@@ -229,12 +271,13 @@ struct ChiefSettingsView: View {
     }
 
     private func save() {
+        guard canSave else { return }
         sending = true; saved = false; problem = nil
         let settings = draft
         Task {
             defer { sending = false }
             do {
-                let result = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: settings)
+                let result = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: settings.schedule)
                 if result.ok != true { throw BoardError(text: result.reason.isEmpty ? "The Board could not confirm the settings change" : result.reason) }
                 savedDraft = settings; saved = true
             } catch { problem = error.localizedDescription }
@@ -371,7 +414,7 @@ struct ChiefHistoryView: View {
     }
 
     var body: some View {
-        Screen(title: "Learn from history", lede: "Pick folders for the Chief to read. Every learned note waits for your approval.", backTitle: "Chief settings") {
+        Screen(title: "Learn from history", lede: "Claude reads the messages in the folders you choose. Every learned note waits for your approval.", backTitle: "Chief settings") {
             ProblemBar()
             if let problem { AlertBanner(text: problem) }
             if let report = model.board.chief?.learning { ChiefLearningStatus(learning: report).tonalBand() }
@@ -415,7 +458,7 @@ struct ChiefHistoryView: View {
                                     .font(Look.secondary).foregroundStyle(Look.ink2).monospacedDigit()
                             }
                             Spacer()
-                            Button("Start learning") { confirmedOffer = offer }.mainButton().disabled(busy || !model.chiefEnabled)
+                            Button("Start learning") { confirmedOffer = offer }.mainButton().disabled(!canStart(offer))
                         }
                     }
                 }
@@ -439,7 +482,7 @@ struct ChiefHistoryView: View {
                 .navigationTitle("Start learning from these folders?")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { confirmedOffer = nil }.disabled(busy) }
-                    ToolbarItem(placement: .confirmationAction) { Button("Start learning") { start(reviewed) }.disabled(busy || !model.chiefEnabled) }
+                    ToolbarItem(placement: .confirmationAction) { Button("Start learning") { start(reviewed) }.disabled(!canStart(reviewed)) }
                 }
             }
             .frame(minWidth: 520, minHeight: 300)
@@ -470,9 +513,9 @@ struct ChiefHistoryView: View {
         Task {
             defer { busy = false }
             do {
-                let found = try await model.chiefRead(ChiefHistory.self, "/v1/chief/history")
+                let found = try await model.scanChiefHistory()
                 history = found
-                selected = Set(found.folders.filter { $0.messages > 0 && !$0.id.isEmpty }.map(\.id))
+                selected.removeAll()
             } catch { problem = error.localizedDescription }
         }
     }
@@ -484,12 +527,22 @@ struct ChiefHistoryView: View {
         let names = history.folders.filter { picked.folders.contains($0.id) }.map(\.folder)
         Task {
             defer { busy = false }
-            do { offer = try await model.estimateChiefLearning(picked, names: names) }
+            do {
+                let estimate = try await model.estimateChiefLearning(picked, names: names)
+                if choice == picked { offer = estimate }
+            }
             catch { problem = error.localizedDescription }
         }
     }
 
+    private func canStart(_ reviewed: ChiefLearningOffer) -> Bool {
+        !busy && model.chiefEnabled && reviewed.choice == choice && reviewed.id == offer?.id &&
+        reviewed.estimate.messages > 0 && !reviewed.id.isEmpty &&
+        !["queued", "running"].contains(model.board.chief?.learning?.status ?? "")
+    }
+
     private func start(_ reviewed: ChiefLearningOffer) {
+        guard canStart(reviewed) else { return }
         busy = true; problem = nil
         Task {
             defer { busy = false }

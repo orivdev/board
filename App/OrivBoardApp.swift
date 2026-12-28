@@ -30,7 +30,7 @@ enum MacLaunch {
         if !MacLaunch.testing, let name = ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES"] {
             MacLaunch.prohibitActivation()
             Task {
-                await DebugPictures.run(BoardModel(), name: name)
+                await DebugPictures.run(name: name)
                 exit(0)
             }
             NSApplication.shared.run()

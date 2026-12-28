@@ -193,3 +193,52 @@ extension ChiefTests {
         #expect(offer.summary.contains("never more than"))
     }
 }
+
+private actor ChiefReviewLink: BoardLink {
+    private(set) var paths: [String] = []
+
+    func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        paths.append(path)
+        switch path {
+        case "/v1/snapshot": return Data(#"{"version":1,"at":1,"chief":{"on":true,"revisionProtocol":1}}"#.utf8)
+        case "/v1/chief/history/scan": return Data(#"{"folders":[]}"#.utf8)
+        case "/v1/chief/suggestion":
+            return Data(#"{"status":"waiting","reason":"The suggested session is no longer available","outcome":"refused"}"#.utf8)
+        default: throw BoardError(text: "Wrong route", status: 404)
+        }
+    }
+}
+
+extension ChiefTests {
+    @Test func historyScanUsesTheHubRoute() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let link = ChiefReviewLink()
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        await model.refresh()
+        let result = try await model.scanChiefHistory()
+        #expect(result.folders.isEmpty)
+        #expect(await link.paths == ["/v1/snapshot", "/v1/chief/history/scan"])
+    }
+
+    @Test func aWaitingSuggestionKeepsItsReasonAndHasNoSuccessConfirmation() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let link = ChiefReviewLink()
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        await model.refresh()
+        let suggestion = try JSONDecoder().decode(ChiefSuggestion.self, from: Data(#"{"id":"s","revision":"shown","kind":"message"}"#.utf8))
+        let reply = try await model.decideChief("approve", shown: suggestion, text: "fixture draft")
+        #expect(reply.reason == "The suggested session is no longer available")
+        #expect(reply.confirmation(for: suggestion) == nil)
+    }
+
+    @Test func aChiefScheduleSaveCannotWriteTheSwitch() throws {
+        var config = ChiefConfiguration()
+        config.on = true
+        config.dailyRuns = 1_000
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(config.schedule)) as? [String: Any]
+        #expect(json?["on"] == nil)
+        #expect(json?["dailyRuns"] as? Int == 1_000)
+    }
+}

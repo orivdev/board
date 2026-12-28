@@ -205,6 +205,7 @@ struct ProjectsView: View {
 }
 
 struct ProjectView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     enum Part: String, CaseIterable { case overview = "Overview", tasks = "Tasks", chat = "Chat", design = "Design" }
 
     @Environment(BoardModel.self) private var model
@@ -243,7 +244,7 @@ struct ProjectView: View {
     }
 
     private var parts: some View {
-        Picker("Part", selection: $part.animation(.snappy)) {
+        Picker("Part", selection: $part.animation(reduceMotion ? nil : .snappy)) {
             ForEach(Part.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
         .pickerStyle(.segmented).labelsHidden()
@@ -258,7 +259,7 @@ struct ProjectView: View {
         return Screen(title: "", barTitle: project.name, backTitle: "Projects", barred: phone) {
             header(project)
             ProblemBar()
-            if !mine.isEmpty { FocusSheet { ForEach(mine) { NeedRow(need: $0, showsProject: false) } } }
+            if !mine.isEmpty { FocusSheet { ForEach(mine, id: \.identity) { NeedRow(need: $0, showsProject: false) } } }
             summaryBand(project)
             if let layer = model.board.layer, layer.jobs.contains(where: { belongs($0.project, to: project) }) {
                 OpenSection("Heavy jobs", note: "Taking turns through Oriv Layer") { LayerJobs(layer: layer, only: project) }
@@ -309,7 +310,7 @@ struct ProjectView: View {
                     .frame(maxWidth: 700, alignment: .leading)
                 LiveStep(text: project.doing, color: Look.hue(project.name), lines: nil)
                 if !project.tasks.isEmpty {
-                    Button { withAnimation(.snappy) { part = .tasks } } label: {
+                    Button { withAnimation(reduceMotion ? nil : .snappy) { part = .tasks } } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             (phone ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                                 Text(summary.goal.isEmpty ? "Tasks" : "Goal: \(summary.goal)")
@@ -338,7 +339,7 @@ struct ProjectView: View {
                 Text(project.now.isEmpty ? "No recent activity" : project.now).font(Look.body).foregroundStyle(Look.ink2)
                 LiveStep(text: project.doing, color: Look.hue(project.name))
                 if project.sessions.isEmpty {
-                    Button("Start in Chat", systemImage: "bubble.left.and.text.bubble.right") { withAnimation(.snappy) { part = .chat } }.secondaryButton()
+                    Button("Start in Chat", systemImage: "bubble.left.and.text.bubble.right") { withAnimation(reduceMotion ? nil : .snappy) { part = .chat } }.secondaryButton()
                 } else {
                     WorkButton(title: "Write a summary and its tasks", name: "summary:\(project.id)") { try await model.summarise(project) }
                 }
@@ -416,7 +417,7 @@ struct ProjectView: View {
                     }
                 }
                 if let design = project.design {
-                    Button { withAnimation(.snappy) { part = .design } } label: {
+                    Button { withAnimation(reduceMotion ? nil : .snappy) { part = .design } } label: {
                         HStack(spacing: 10) {
                             HStack(spacing: 4) {
                                 ForEach(design.colors.prefix(4), id: \.self) { swatch in

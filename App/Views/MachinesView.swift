@@ -118,12 +118,12 @@ struct MachinesView: View {
     @ViewBuilder private func meters(_ m: Machine) -> some View {
         Meter(name: "Processor", value: "\(Int(m.cpu))%", part: m.cpu / 100)
         Meter(name: "Memory", value: memorySummary(m), part: m.memoryTotalGb > 0 ? 1 - m.memoryFreeGb / m.memoryTotalGb : 0)
-        Meter(name: "Storage", value: "\(Int(m.diskFreeGb)) GB free", part: m.state == "low" ? 0.94 : 0.4, warn: m.state == "low")
+        Meter(name: "Storage", value: "\(Int(m.diskFreeGb)) GB free", warn: m.state == "low")
     }
 }
 
 struct Meter: View {
-    var name: String; var value: String; var part: Double; var warn = false
+    var name: String; var value: String; var part: Double? = nil; var warn = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -131,7 +131,7 @@ struct Meter: View {
             Text(value).font(Look.body.weight(.semibold))
                 .foregroundStyle(warn ? Look.warn : Look.ink)
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
-            Bar(part: part, color: (warn || part > 0.9) ? Look.warn : Look.brandFill)
+            if let part { Bar(part: part, color: (warn || part > 0.9) ? Look.warn : Look.brandFill) }
         }
         .accessibilityElement(children: .combine)
     }

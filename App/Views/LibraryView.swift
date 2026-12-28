@@ -270,13 +270,15 @@ struct NewProjectView: View {
             guard !filled else { return }
             filled = true
             if new.decisions.isEmpty { new.decisions = library.decisions.filter(\.on) }
-            if new.environment.isEmpty { new.environment = model.board.machines.first?.environment ?? "" }
+            if new.environment.isEmpty { new.environment = model.board.machines.first { $0.state != "away" }?.environment ?? "" }
             if new.agent == nil { new.agent = model.board.settings.chatAgent }
         }
     }
 
     private func create() {
         working = true
-        Task { if await model.attempt({ try await model.create(new) }) { dismiss() }; working = false }
+        var project = new
+        if project.goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { project.start = false }
+        Task { if await model.attempt({ try await model.create(project) }) { dismiss() }; working = false }
     }
 }

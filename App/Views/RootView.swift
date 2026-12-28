@@ -57,6 +57,8 @@ struct RootView: View {
     @State var spot: Spot? = .today
     @State private var paths: [Spot: NavigationPath] = [:]
     @State private var showSettings = false
+    @State private var leavingFor: Spot?
+    @State private var confirmingLeave = false
 
     var body: some View {
         @Bindable var model = model
@@ -81,15 +83,22 @@ struct RootView: View {
             await model.follow()
         }
         .alert("That didn't work", isPresented: Binding { model.notice != nil } set: { if !$0 { model.notice = nil } }) {} message: { Text(model.notice ?? "") }
+        .confirmationDialog("Discard unsaved Chief settings?", isPresented: $confirmingLeave, titleVisibility: .visible) {
+            Button("Discard changes", role: .destructive) {
+                paths[spot ?? .today] = NavigationPath()
+                model.chiefSettingsDirty = false
+                spot = leavingFor
+            }
+        }
         #if os(iOS)
-        .sheet(isPresented: $showSettings) { SettingsView(isSheet: true) }
+        .sheet(isPresented: $showSettings) { SettingsView(isSheet: true).interactiveDismissDisabled(model.chiefSettingsDirty) }
         #endif
     }
 
     @ViewBuilder private var places: some View {
         #if os(macOS)
         NavigationSplitView {
-            List(selection: $spot) {
+            List(selection: selection) {
                 Section("Now") {
                     Label(Spot.today.title, systemImage: Spot.today.symbol).symbolVariant(.none)
                         .badge(model.visibleNeeds.count).tag(Spot.today)
@@ -112,7 +121,7 @@ struct RootView: View {
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 0) {
                     Rectangle().fill(Look.line).frame(height: 0.5).padding(.horizontal, 12)
-                    Button { spot = .settings } label: {
+                    Button { selection.wrappedValue = .settings } label: {
                         Label("Settings", systemImage: "gearshape").symbolVariant(.none)
                             .font(Look.secondary.weight(spot == .settings ? .semibold : .medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -131,12 +140,12 @@ struct RootView: View {
             }
             .id(spot)
         }
-        .focusedSceneValue(\.place, $spot)
+        .focusedSceneValue(\.place, selection)
         .onChange(of: model.board.chief != nil) { _, supported in
             if !supported, spot == .chief { spot = .today }
         }
         #else
-        TabView(selection: Binding { spot ?? .today } set: { spot = $0 }) {
+        TabView(selection: Binding { spot ?? .today } set: { selection.wrappedValue = $0 }) {
             ForEach(Spot.phoneTabs(hasChief: model.board.chief != nil), id: \.self) { item in
                 Tab(item.tabTitle, systemImage: item.symbol, value: item) {
                     NavigationStack(path: path(item)) {
@@ -160,6 +169,14 @@ struct RootView: View {
             if !supported, spot == .chief { spot = .today }
         }
         #endif
+    }
+
+    private var selection: Binding<Spot?> {
+        Binding { spot } set: { target in
+            guard target != spot else { return }
+            if model.chiefSettingsDirty { leavingFor = target; confirmingLeave = true }
+            else { spot = target }
+        }
     }
 
     private func path(_ spot: Spot) -> Binding<NavigationPath> {

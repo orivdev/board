@@ -109,7 +109,15 @@ enum Keychain {
 
     #if DEBUG
     /// Test runs keep the key in memory, so they never touch the keychain.
-    private static let testing = ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES"] != nil
+    private static let testing: Bool = {
+        let process = ProcessInfo.processInfo
+        return process.environment["ORIV_BOARD_PICTURES"] != nil ||
+            process.environment["ORIV_BOARD_HEADLESS_TEST"] == "1" ||
+            process.environment["XCTestConfigurationFilePath"] != nil ||
+            process.environment["XCTestBundlePath"] != nil ||
+            process.environment["ORIV_BOARD_SAMPLE_STATE"] != nil ||
+            process.arguments.contains("-sample") || process.arguments.contains("-unpaired-sample")
+    }()
     nonisolated(unsafe) private static var forNow: String?
     #endif
 

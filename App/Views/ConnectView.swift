@@ -95,7 +95,6 @@ struct SettingsView: View {
 
     @State private var settings = BoardSettings()
     @State private var loaded = false
-    @AppStorage("lock") private var lock = true
     @State private var leaving = false
     @State private var devices: [String] = []
     @State private var code: String?
@@ -118,15 +117,15 @@ struct SettingsView: View {
                 #endif
                 devices = (try? await model.devices()) ?? []
             }
-            .onChange(of: settings) { _, now in
-                guard loaded, !isSheet, now != model.board.settings else { return }
-                Task { _ = await model.attempt { try await model.save(now) } }
+            .onChange(of: model.settingsProblem) { _, problem in
+                if problem != nil && !isSheet { settings = model.board.settings }
             }
     }
 
     private var page: some View {
         Screen(title: "Settings") {
             ProblemBar()
+            if let problem = model.settingsProblem, !isSheet { AlertBanner(text: problem) }
             SplitColumns {
                 chatsSection
                 summariesSection
@@ -157,7 +156,7 @@ struct SettingsView: View {
         OpenSection("Chats") {
             OpenList(rowPadding: 10) {
                 LabeledRow("New chats use") {
-                    Picker("New chats use", selection: $settings.chatAgent) {
+                    Picker("New chats use", selection: setting(\.chatAgent)) {
                         ForEach(model.board.agents) { choice in
                             #if os(iOS)
                             ForEach(choice.models) { Text("\(shortAgentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
@@ -176,11 +175,11 @@ struct SettingsView: View {
         return OpenSection("Summaries") {
             OpenList(rowPadding: 10) {
                 LabeledRow("Written by") {
-                    Picker("Written by", selection: $settings.summaryAgent) {
+                    Picker("Written by", selection: setting(\.summaryAgent)) {
                         ForEach(["claude", "codex", "antigravity"], id: \.self) { Text(agentName($0)).tag($0) }
                     }.labelsHidden().tint(Look.ink).fixedSize()
                 }
-                SwitchRow(title: "Keep summaries up to date", note: "Updates active projects every 30 min", isOn: $settings.autoSummaries)
+                SwitchRow(title: "Keep summaries up to date", note: "Updates active projects every 30 min", isOn: setting(\.autoSummaries))
                 if let today = boardSettings.summaryDollarsToday, let month = boardSettings.summaryDollarsThisMonth {
                     #if os(iOS)
                     LabeledRow("Summary cost", value: "\(chiefCost(today)) today, \(chiefCost(month)) month")
@@ -197,7 +196,7 @@ struct SettingsView: View {
     #if os(iOS)
     private var securitySection: some View {
         OpenSection("Security") {
-            OpenList(rowPadding: 10) { SwitchRow(title: "Ask for Face ID", note: "Locks the app when you leave it", isOn: $lock) }
+            OpenList(rowPadding: 10) { SwitchRow(title: "Ask for Face ID", note: "Locks the app when you leave it", isOn: Bindable(model).useAppLock) }
         }
     }
     #endif
@@ -268,6 +267,14 @@ struct SettingsView: View {
         }
     }
 
+    private func setting<Value>(_ key: WritableKeyPath<BoardSettings, Value>) -> Binding<Value> {
+        Binding { settings[keyPath: key] } set: { value in
+            guard loaded else { return }
+            settings[keyPath: key] = value
+            if !isSheet { model.saveLatestSettings(settings) }
+        }
+    }
+
     private func saveAndDismiss() {
         Task { if await model.attempt({ try await model.save(settings) }) { dismiss() } }
     }
@@ -275,7 +282,8 @@ struct SettingsView: View {
 
 #if os(iOS)
 struct AppLock<Content: View>: View {
-    @AppStorage("lock") private var lock = true
+    @Environment(BoardModel.self) private var model
+    private var lock: Bool { model.useAppLock }
     @Environment(\.scenePhase) private var phase
     @ViewBuilder var content: Content
     @State private var open = false

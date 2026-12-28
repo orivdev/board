@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Every project's tasks in one place.
 struct TasksView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(BoardModel.self) private var model
     @State private var only: String?
     @State private var adding = false
@@ -45,7 +46,7 @@ struct TasksView: View {
 
     private func pill(_ name: String, _ id: String?) -> some View {
         let on = only == id
-        return Button { withAnimation(.snappy) { only = id } } label: {
+        return Button { withAnimation(reduceMotion ? nil : .snappy) { only = id } } label: {
             HStack(spacing: 6) {
                 if id != nil { ProjectDot(name: name, size: 8) }
                 Text(name).font(Look.secondary.weight(.semibold)).foregroundStyle(on ? .white : Look.ink)
@@ -117,6 +118,7 @@ struct TaskGroups: View {
 }
 
 struct TaskRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(BoardModel.self) private var model
     var project: Project
     var item: WorkItem
@@ -135,10 +137,10 @@ struct TaskRow: View {
     var body: some View {
         let done = item.state == "done"
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Button { withAnimation(.snappy) { model.change(project, "state", item, state: done ? "next" : "done") } } label: {
+            Button { withAnimation(reduceMotion ? nil : .snappy) { model.change(project, "state", item, state: done ? "next" : "done") } } label: {
                 Image(systemName: done ? "checkmark.circle.fill" : "circle")
                     .font(.title3).foregroundStyle(done ? Look.ok : Look.ink3)
-                    .contentTransition(.symbolEffect(.replace)).frame(width: 24).contentShape(.rect.inset(by: -9))
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace)).frame(width: 24).contentShape(.rect.inset(by: -9))
             }
             .buttonStyle(.plain).accessibilityLabel(done ? "Mark \(item.title) as not done" : "Mark \(item.title) as done")
 
@@ -165,7 +167,7 @@ struct TaskRow: View {
             Spacer(minLength: 8)
 
             #if os(macOS)
-            if raised, project.hasChat { NavigationLink("Open chat", value: Spot.project(project.id)).secondaryButton() }
+            if raised, project.hasChat { NavigationLink("Open chat") { ChatScreen(target: .board(project.id), title: project.name) }.secondaryButton() }
             #endif
             if done { Ago(at: item.at) }
             Menu { actions } label: {

@@ -3,6 +3,7 @@ import SwiftUI
 
 /// The day as open strands on Look.canvas: bars where agents worked, hollow rings where something shipped.
 struct DayStrip: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     var projects: [Project]
     @State private var width: CGFloat = 0
     @ScaledMetric(relativeTo: .subheadline) private var row: CGFloat = 26
@@ -17,10 +18,15 @@ struct DayStrip: View {
             let length = max(3600, now.timeIntervalSince(from))
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(projects) { project in
-                    NavigationLink(value: Spot.project(project.id)) { strand(project, from: from, length: length) }
+                    NavigationLink(value: Spot.project(project.id)) {
+                        if typeSize.isAccessibilitySize {
+                            Text(spoken(project, from: from)).font(Look.body).foregroundStyle(Look.ink)
+                                .fixedSize(horizontal: false, vertical: true).padding(.vertical, 6)
+                        } else { strand(project, from: from, length: length) }
+                    }
                         .buttonStyle(.plain).accessibilityLabel(spoken(project, from: from))
                 }
-                hours(from: from, length: length)
+                if !typeSize.isAccessibilitySize { hours(from: from, length: length) }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
@@ -107,6 +113,7 @@ struct DayStrip: View {
 
 /// Merged or released work, resting directly on Look.canvas.
 struct ShippedList: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
     var items: [(Project, Shipped)]
     var showsProject = true
@@ -138,7 +145,7 @@ struct ShippedList: View {
                 }
             }
             if items.count > limit {
-                Button(all ? "Show fewer" : "Show all \(items.count)") { withAnimation(.snappy) { all.toggle() } }
+                Button(all ? "Show fewer" : "Show all \(items.count)") { withAnimation(reduceMotion ? nil : .snappy) { all.toggle() } }
                     .buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.brand)
             }
         }

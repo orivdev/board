@@ -74,7 +74,8 @@ import Testing
 
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
-        #expect(model.pendingAnswers[need.id]?.label == "Publish")
+        #expect(model.pendingAnswers[need.identity]?.label == "Publish")
+        #expect(clock.durations == [.seconds(5)])
         #expect(await link.answers.isEmpty)
 
         clock.fireAll()
@@ -92,8 +93,10 @@ import Testing
 
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
-        model.undoQuickAnswer(need.id)
-        #expect(model.pendingAnswers[need.id] == nil)
+        let deadline = try #require(model.pendingAnswers[need.identity]?.deadline)
+        model.now = { deadline.addingTimeInterval(-0.001) }
+        model.undoQuickAnswer(need.identity)
+        #expect(model.pendingAnswers[need.identity] == nil)
 
         clock.fireAll()
         await Task.yield()
@@ -109,7 +112,7 @@ import Testing
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         model.queueQuickAnswer(need, option: need.questions[0].options![1])
         await clock.waitUntilSleeping()
-        #expect(model.pendingAnswers[need.id]?.label == "Publish")
+        #expect(model.pendingAnswers[need.identity]?.label == "Publish")
 
         clock.fireAll()
         await waitUntil { await link.answers.count == 1 && !model.hasActiveAnswers }
@@ -129,7 +132,7 @@ import Testing
 
         // Vanishes completely while 5s runs
         model.setSampleBoard(Snapshot())
-        #expect(model.pendingAnswers[need.id] == nil)
+        #expect(model.pendingAnswers[need.identity] == nil)
         #expect(model.answerNotice == "This question changed. Nothing was sent.")
         model.dismissAnswerNotice()
         #expect(model.answerNotice == nil)
@@ -147,7 +150,7 @@ import Testing
         var replaced = Snapshot()
         replaced.needs = [makeNeed(request: "req-2", options: need.questions[0].options!)]
         model.setSampleBoard(replaced)
-        #expect(model.pendingAnswers[need.id] == nil)
+        #expect(model.pendingAnswers[need.identity] == nil)
         #expect(model.answerNotice == "This question changed. Nothing was sent.")
         clock.fireAll()
         await Task.yield()
@@ -171,10 +174,13 @@ import Testing
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         #expect(model.pendingAnswers.isEmpty)
 
-        // Once Board drops req-1, answeredRequests is cleared
+        // A later stale poll cannot reintroduce an answered request.
         await link.setKeepNeed(false)
         await model.refresh()
-        #expect(model.answeredRequests.isEmpty)
+        #expect(model.answeredRequests.contains(need.identity))
+        await link.setKeepNeed(true)
+        await model.refresh()
+        #expect(model.visibleNeeds.isEmpty)
 
         // Same for "Send answer" (submitAnswer)
         let need2 = makeNeed(request: "req-form", options: [Question.Option(label: "One"), Question.Option(label: "Two"), Question.Option(label: "Three")])
@@ -188,17 +194,16 @@ import Testing
         #expect(await link.answers.count == 2)
     }
 
-    // Point 18: refusal shows error; connection break during send marks uncertain until "Answer again".
     @Test func refusalShowsErrorAndConnectionBreakMarksUncertain() async throws {
         let clock = FakeClock()
-        let link = AnswerFixtureLink(failError: BoardError(text: "Already closed", status: 400))
+        let link = AnswerFixtureLink(failError: BoardError(text: "Already closed", status: 400, outcome: .refused))
         let (model, need) = makeModel(link: link, clock: clock)
 
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
         clock.fireAll()
-        await waitUntil { !model.hasActiveAnswers && model.answerProblems[need.id] != nil }
-        #expect(model.answerProblems[need.id] == "Already closed")
+        await waitUntil { !model.hasActiveAnswers && model.answerProblems[need.identity] != nil }
+        #expect(model.answerProblems[need.identity] == "Already closed")
         #expect(!model.isUncertainAnswer(need))
 
         // Now simulate connection loss mid-send
@@ -213,9 +218,9 @@ import Testing
         model.queueQuickAnswer(need, option: need.questions[0].options![1])
         #expect(model.pendingAnswers.isEmpty)
 
-        // Owner chooses "Answer again"
-        model.retryUncertainAnswer(need)
-        #expect(!model.isUncertainAnswer(need))
+        await model.submitAnswer(need, ["q1": .one("Wait")])
+        #expect(model.isUncertainAnswer(need))
+        #expect(await link.answers.isEmpty)
     }
 
     // Point 19: going to background while a send is already running awaits that send.
@@ -231,7 +236,7 @@ import Testing
         // Wait until the network call is actually in flight
         await sendGate.waitUntilSleeping()
         #expect(model.hasActiveAnswers)
-        #expect(model.pendingAnswers[need.id]?.sending == true)
+        #expect(model.pendingAnswers[need.identity]?.sending == true)
 
         var flushFinished = false
         let flushTask = Task { @MainActor in
@@ -296,6 +301,106 @@ import Testing
         #expect(await link.answers.count == 1)
     }
 
+    @Test func anOlderRefreshCannotOverwriteANewerRefresh() async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let older = Task { await model.refresh() }
+        await waitUntil { await link.started == 1 }
+        let newer = Task { await model.refresh() }
+        await waitUntil { await link.started == 2 }
+        await link.reply(2, hub: "Newer")
+        await newer.value
+        await link.reply(1, hub: "Older")
+        await older.value
+        #expect(model.board.hub == "Newer")
+    }
+
+    @Test func disconnectWhileRefreshingPreventsThePrivateSnapshotFromReturning() async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let task = Task { await model.refresh() }
+        await waitUntil { await link.started == 1 }
+        model.disconnect()
+        await link.reply(1, hub: "private fixture")
+        await task.value
+        #expect(model.phase == .unpaired)
+        #expect(model.board.hub.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: storage.appending(path: "board.json").path))
+    }
+
+    @Test func anUncertainAnswerSurvivesRestartWithoutStoringTheAnswer() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let link = AnswerFixtureLink(failError: BoardError(text: "T3 Code unavailable", status: 503, outcome: .unclear))
+        let need = makeNeed(request: "req-1", options: [Question.Option(label: "Publish"), Question.Option(label: "Wait")])
+        var snapshot = Snapshot()
+        snapshot.needs = [need]
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        model.setSampleBoard(snapshot)
+        await model.submitAnswer(need, ["q1": .one("fixture body to omit")])
+        #expect(model.isUncertainAnswer(need))
+        let text = try String(contentsOf: storage.appending(path: "uncertain-answers.json"), encoding: .utf8)
+        #expect(!text.contains("fixture body to omit"))
+        let reopened = BoardModel(testLink: link, address: "fixture", storage: storage)
+        reopened.setSampleBoard(snapshot)
+        #expect(reopened.isUncertainAnswer(need))
+        await reopened.submitAnswer(need, ["q1": .one("another answer")])
+        #expect(await link.calls == 1)
+    }
+
+    @Test func aReplacedQuestionWithTheSameRowIdCannotBeSubmitted() async {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink()
+        let (model, old) = makeModel(link: link, clock: clock)
+        var replacement = old
+        replacement.thread?.thread = "different-session"
+        var snapshot = Snapshot()
+        snapshot.needs = [replacement]
+        model.setSampleBoard(snapshot)
+        await model.submitAnswer(old, ["q1": .one("Publish")])
+        #expect(model.answerNotice == "This question changed. Nothing was sent.")
+        #expect(await link.calls == 0)
+    }
+
+    @Test func aLatestOffSelectionIsSentEvenWhenTheFirstSaveIsStillRunning() async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        var settings = BoardSettings()
+        settings.autoSummaries = true
+        model.saveLatestSettings(settings)
+        await waitUntil { await link.choices == [true] }
+        settings.autoSummaries = false
+        model.saveLatestSettings(settings)
+        await link.reply(1, hub: "")
+        await waitUntil { await link.choices == [true, false] }
+        await link.reply(2, hub: "")
+        await waitUntil { !model.board.settings.autoSummaries }
+        #expect(model.settingsProblem == nil)
+    }
+
+    @Test func failedSettingsSaveReportsTheErrorAndReadsTheBoard() async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        var changed = BoardSettings()
+        changed.autoSummaries = true
+        model.saveLatestSettings(changed)
+        await waitUntil { await link.choices == [true] }
+        await link.refuse(1)
+        await waitUntil { await link.started == 2 }
+        await link.reply(2, hub: "Fixture")
+        await waitUntil { model.settingsProblem != nil }
+        #expect(model.settingsProblem == "Settings were refused")
+        #expect(!model.board.settings.autoSummaries)
+    }
+
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
         Need(
             id: "need-catalog", kind: "question", title: "Publish winter page?", detail: "",
@@ -317,27 +422,29 @@ import Testing
     }
 
     private func waitUntil(_ condition: @escaping () async -> Bool) async {
-        for _ in 0..<200 {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
             if await condition() { return }
-            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(5))
         }
+        Issue.record("Timed out waiting for the condition")
     }
 }
 
 private final class FakeClock: @unchecked Sendable {
     private let lock = NSLock()
     private var waiters: [CheckedContinuation<Void, any Error>] = []
-    private var arrived: [CheckedContinuation<Void, Never>] = []
+    private var requested: [Duration] = []
+    var durations: [Duration] { lock.withLock { requested } }
+    private var hasWaiters: Bool { lock.withLock { !waiters.isEmpty } }
 
     func sleep(_ duration: Duration) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 lock.lock()
+                requested.append(duration)
                 waiters.append(cont)
-                let notify = arrived
-                arrived.removeAll()
                 lock.unlock()
-                for n in notify { n.resume() }
             }
         } onCancel: {
             lock.lock()
@@ -349,16 +456,12 @@ private final class FakeClock: @unchecked Sendable {
     }
 
     func waitUntilSleeping() async {
-        await withCheckedContinuation { cont in
-            lock.lock()
-            if !waiters.isEmpty {
-                lock.unlock()
-                cont.resume()
-            } else {
-                arrived.append(cont)
-                lock.unlock()
-            }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if hasWaiters { return }
+            try? await Task.sleep(for: .milliseconds(5))
         }
+        Issue.record("The test clock was never asked to wait")
     }
 
     func fireAll() {
@@ -370,6 +473,29 @@ private final class FakeClock: @unchecked Sendable {
     }
 }
 
+private actor OvertakenLink: BoardLink {
+    private(set) var started = 0
+    private(set) var choices: [Bool] = []
+    private var replies: [Int: CheckedContinuation<Data, any Error>] = [:]
+
+    func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if path == "/v1/settings", let body { choices.append(try JSONDecoder().decode(BoardSettings.self, from: body).autoSummaries) }
+        started += 1
+        let number = started
+        return try await withCheckedThrowingContinuation { replies[number] = $0 }
+    }
+
+    func refuse(_ number: Int) {
+        replies.removeValue(forKey: number)?.resume(throwing: BoardError(text: "Settings were refused", status: 400))
+    }
+
+    func reply(_ number: Int, hub: String) {
+        replies.removeValue(forKey: number)?.resume(returning: Data("""
+            {"version":1,"at":1,"hub":"\(hub)","projects":[]}
+            """.utf8))
+    }
+}
+
 private actor AnswerFixtureLink: BoardLink {
     struct Sent: Sendable { var request: String; var answer: String }
     var failError: (any Error)?
@@ -377,6 +503,7 @@ private actor AnswerFixtureLink: BoardLink {
     var keptRequest: String = "req-1"
     var sendGate: FakeClock?
     private(set) var answers: [Sent] = []
+    private(set) var calls = 0
 
     init(failError: (any Error)? = nil, keepNeedInSnapshot: Bool = false, sendGate: FakeClock? = nil) {
         self.failError = failError
@@ -402,13 +529,14 @@ private actor AnswerFixtureLink: BoardLink {
             return Data(#"{"version":1,"at":1,"projects":[]}"#.utf8)
         }
         if path == "/v1/answer" {
+            calls += 1
             if let sendGate { try await sendGate.sleep(.seconds(1)) }
             if let failError { throw failError }
             let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
             let req = obj?["request"] as? String ?? ""
             let map = obj?["answers"] as? [String: String] ?? [:]
             answers.append(Sent(request: req, answer: map.values.first ?? ""))
-            return Data("{}".utf8)
+            return Data(#"{"ok":true}"#.utf8)
         }
         return Data("{}".utf8)
     }

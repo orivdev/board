@@ -48,6 +48,11 @@ struct Need: Codable, Identifiable, Sendable {
     var request: String
 
     /// One single-select question with two short options and no descriptions: eligible for one-tap Undo send.
+    var identity: String {
+        [id, thread?.environment ?? "", thread?.thread ?? "", request]
+            .map { "\($0.utf8.count):\($0)" }.joined()
+    }
+
     var quickQuestion: (question: Question, options: [Question.Option])? {
         guard kind == "question", questions.count == 1, let question = questions.first,
               question.multiSelect != true, let options = question.options, options.count == 2,
@@ -57,7 +62,7 @@ struct Need: Codable, Identifiable, Sendable {
     }
 }
 
-struct Question: Codable, Identifiable, Sendable {
+struct Question: Codable, Identifiable, Equatable, Sendable {
     struct Option: Codable, Hashable, Sendable {
         var label: String
         var description: String?

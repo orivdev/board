@@ -308,9 +308,8 @@ enum SampleBoard {
               let quick = need.quickQuestion, let first = quick.options.first else { return nil }
         let now = Date.now
         return BoardModel.PendingAnswer(
-            needId: need.id,
-            request: need.request,
-            questionId: quick.question.id,
+            key: need.identity,
+            question: quick.question,
             label: first.label,
             value: first.value ?? first.label,
             started: now.addingTimeInterval(-1),

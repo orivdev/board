@@ -175,6 +175,7 @@ struct Screen<Content: View, Trailing: View>: View {
     var barTitle: String?
     var topNote: String?
     var backTitle: String?
+    var onBack: (() -> Void)?
     var width: CGFloat = 880
     var wideCap = true
     var centered = false
@@ -185,7 +186,7 @@ struct Screen<Content: View, Trailing: View>: View {
     @State private var availableWidth: CGFloat = 0
     @State private var scrolled = false
 
-    init(title: String, lede: String? = nil, barTitle: String? = nil, topNote: String? = nil, backTitle: String? = nil,
+    init(title: String, lede: String? = nil, barTitle: String? = nil, topNote: String? = nil, backTitle: String? = nil, onBack: (() -> Void)? = nil,
          width: CGFloat = 880, wideCap: Bool = true, centered: Bool = false, barred: Bool = false,
          @ViewBuilder content: () -> Content, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
         self.title = title
@@ -193,6 +194,7 @@ struct Screen<Content: View, Trailing: View>: View {
         self.barTitle = barTitle
         self.topNote = topNote
         self.backTitle = backTitle
+        self.onBack = onBack
         self.width = width
         self.wideCap = wideCap
         self.centered = centered
@@ -221,7 +223,7 @@ struct Screen<Content: View, Trailing: View>: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Look.gap) {
                 #if os(macOS)
-                if let backTitle { BackLink(backTitle) }
+                if let backTitle { BackLink(backTitle, action: onBack) }
                 #endif
                 if !title.isEmpty {
                     HStack(alignment: .top, spacing: 16) {
@@ -275,10 +277,12 @@ struct BackLink: View {
     @Environment(\.dismiss) private var dismiss
     var title: String
 
-    init(_ title: String) { self.title = title }
+    var action: (() -> Void)?
+
+    init(_ title: String, action: (() -> Void)? = nil) { self.title = title; self.action = action }
 
     var body: some View {
-        Button { dismiss() } label: {
+        Button { if let action { action() } else { dismiss() } } label: {
             HStack(spacing: 4) {
                 Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
                 Text(title).font(Look.secondary.weight(.medium))
@@ -501,8 +505,12 @@ struct AlertBanner: View {
             Text(text).font(Look.secondary).foregroundStyle(Look.warn).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             if let dismiss {
-                Button("Close", systemImage: "xmark", action: dismiss)
-                    .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(Look.warn)
+                Button(action: dismiss) {
+                    Label("Close", systemImage: "xmark").labelStyle(.iconOnly)
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+                        #endif
+                }.buttonStyle(.plain).foregroundStyle(Look.warn)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 13)

@@ -13,9 +13,8 @@ final class BoardModel {
     enum Phase { case unpaired, connecting, ready }
 
     struct PendingAnswer: Equatable, Sendable {
-        let needId: String
-        let request: String
-        let questionId: String
+        let key: String
+        let question: Question
         let label: String
         let value: String
         let started: Date
@@ -43,6 +42,19 @@ final class BoardModel {
     @ObservationIgnored var answerDelay: Duration = .seconds(5)
     @ObservationIgnored var wait: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     @ObservationIgnored var now: () -> Date = { .now }
+    @ObservationIgnored private var connection = 0
+    @ObservationIgnored private var refreshNumber = 0
+    @ObservationIgnored private var settingsTask: Task<Void, Never>?
+    @ObservationIgnored private var nextSettings: BoardSettings?
+    private(set) var settingsProblem: String?
+    var chiefSettingsDirty = false
+    var useAppLock: Bool {
+        get { access(keyPath: \.useAppLock); return !isolated && (UserDefaults.standard.object(forKey: "lock") as? Bool ?? true) }
+        set {
+            guard !isolated else { return }
+            withMutation(keyPath: \.useAppLock) { UserDefaults.standard.set(newValue, forKey: "lock") }
+        }
+    }
     @ObservationIgnored private var storageDirectory = URL.applicationSupportDirectory
     @ObservationIgnored private var fixtureAddress: String?
     #if DEBUG
@@ -57,24 +69,27 @@ final class BoardModel {
 
     init() {
         #if os(macOS)
-        if MacLaunch.testing { phase = .ready; return }
+        if MacLaunch.testing {
+            storageDirectory = .temporaryDirectory.appending(path: UUID().uuidString)
+            fixtureAddress = ""
+            phase = .ready
+            return
+        }
         #endif
         #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-unpaired-sample") {
+            fixtureAddress = ""; sampleMode = true; phase = .unpaired; return
+        }
         if let state = Self.launchSampleState() {
             let sample = SampleBoard.snapshot(state)
             board = sample
             fixtureAddress = SampleBoard.address
             sampleMode = true
             if state == .answers, let pending = SampleBoard.pendingAnswer(for: sample) {
-                pendingAnswers[pending.needId] = pending
+                pendingAnswers[pending.key] = pending
             }
             phase = .ready
             Look.share(board.projects.map(\.name))
-            return
-        }
-        if let sample = ProcessInfo.processInfo.environment["ORIV_BOARD_SAMPLE"], let data = FileManager.default.contents(atPath: sample), let board = try? JSONDecoder().decode(Snapshot.self, from: data) {
-            self.board = board
-            phase = .ready
             return
         }
         #endif
@@ -88,7 +103,7 @@ final class BoardModel {
         self.problem = problem
         self.fixtureAddress = sampleAddress
         self.sampleMode = sampleAddress != nil
-        if let pendingAnswer { pendingAnswers[pendingAnswer.needId] = pendingAnswer }
+        if let pendingAnswer { pendingAnswers[pendingAnswer.key] = pendingAnswer }
         phase = .ready
         Look.share(board.projects.map(\.name))
     }
@@ -98,6 +113,7 @@ final class BoardModel {
         link = testLink
         fixtureAddress = address
         storageDirectory = storage
+        loadAnswerMarks()
     }
     #endif
 
@@ -119,6 +135,8 @@ final class BoardModel {
     }
     #endif
 
+    var isolated: Bool { fixtureAddress != nil }
+
     var address: String { fixtureAddress ?? UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }
 
     /// What the address says when this device goes through iCloud.
@@ -126,15 +144,20 @@ final class BoardModel {
     var throughCloud: Bool { address == Self.cloud }
 
     private func connect() {
+        connection += 1
         Look.share(board.projects.map(\.name))
         guard !address.isEmpty, let key = Keychain.read() else { phase = .unpaired; return }
         if throughCloud { link = CloudLink(key: key) } else if let url = URL(string: address) { link = DirectLink(address: url, key: key) }
+        loadAnswerMarks()
         phase = link == nil ? .unpaired : board.at > 0 ? .ready : .connecting
         startRelay()
     }
 
     func pairThroughCloud(code: String, name: String) async throws {
+        guard !isolated else { throw BoardError(text: "Pairing is unavailable in sample mode") }
+        let connected = connection
         let key = try await CloudLink.pair(code: code, name: name)
+        guard connected == connection else { throw CancellationError() }
         try Keychain.save(key)
         UserDefaults.standard.set(Self.cloud, forKey: Self.addressKey)
         connect()
@@ -150,8 +173,9 @@ final class BoardModel {
     #endif
 
     var relaying: Bool {
-        get { access(keyPath: \.relaying); return UserDefaults.standard.bool(forKey: "relay") }
+        get { access(keyPath: \.relaying); return !isolated && UserDefaults.standard.bool(forKey: "relay") }
         set {
+            guard !isolated else { return }
             withMutation(keyPath: \.relaying) { UserDefaults.standard.set(newValue, forKey: "relay") }
             startRelay()
             #if os(macOS)
@@ -175,10 +199,13 @@ final class BoardModel {
     }
 
     func pair(address: String, code: String, name: String) async throws {
+        guard !isolated else { throw BoardError(text: "Pairing is unavailable in sample mode") }
         var text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.contains("://") { text = (text.hasPrefix("127.") || text.hasPrefix("localhost") ? "http://" : "https://") + text }
         guard let url = URL(string: text), url.host() != nil else { throw BoardError(text: "The address is not right") }
+        let connected = connection
         let key = try await DirectLink.pair(address: url, code: code, name: name)
+        guard connected == connection else { throw CancellationError() }
         try Keychain.save(key)
         UserDefaults.standard.set(text, forKey: Self.addressKey)
         connect()
@@ -192,7 +219,7 @@ final class BoardModel {
     /// open --env ORIV_BOARD_PAIR="<address, or iCloud>|<code>" [--env ORIV_BOARD_RELAY=1] -a "Oriv Board"
     func pairFromLaunch() async {
         let environment = ProcessInfo.processInfo.environment
-        guard !launched else { return }
+        guard !isolated, !launched else { return }
         launched = true
         guard let parts = environment["ORIV_BOARD_PAIR"]?.split(separator: "|"), parts.count == 2 else { return }
         let name = Host.current().localizedName ?? "Mac"
@@ -210,8 +237,19 @@ final class BoardModel {
     #endif
 
     func disconnect() {
-        Keychain.remove()
-        UserDefaults.standard.removeObject(forKey: Self.addressKey)
+        connection += 1
+        if !isolated {
+            Keychain.remove()
+            UserDefaults.standard.removeObject(forKey: Self.addressKey)
+        }
+        if isolated { fixtureAddress = "" }
+        settingsTask?.cancel()
+        settingsTask = nil
+        nextSettings = nil
+        settingsProblem = nil
+        chiefSettingsDirty = false
+        problem = nil
+        notice = nil
         try? FileManager.default.removeItem(at: cache)
         link = nil
         chiefPending = nil
@@ -255,8 +293,11 @@ final class BoardModel {
 
     func refresh() async {
         guard let link else { return }
+        refreshNumber += 1
+        let number = refreshNumber, connected = connection
         do {
             let data = try await link.call("GET", "/v1/snapshot", body: nil)
+            guard connected == connection, number == refreshNumber else { return }
             board = try JSONDecoder().decode(Snapshot.self, from: data)
             reconcilePendingAnswers()
             if !chiefEnabled || board.chief?.omittedCount == 0 { chiefPending = nil }
@@ -266,10 +307,12 @@ final class BoardModel {
             try? data.write(to: cache, options: .atomic)
         } catch is CancellationError {
         } catch let error as BoardError {
+            guard connected == connection, number == refreshNumber else { return }
             if error.unpaired { disconnect() }
             problem = error.unpaired ? "This device was removed from the Board. Connect it again with a new code." : error.text
         } catch let error as URLError where error.code == .cancelled {
         } catch {
+            guard connected == connection, number == refreshNumber else { return }
             problem = "The Board's answer could not be read. The app or the Board may need an update."
         }
     }
@@ -296,12 +339,14 @@ final class BoardModel {
 
     /// For buttons: shows what went wrong instead of throwing.
     func attempt(refreshAfter: Bool = true, _ work: () async throws -> Void) async -> Bool {
+        let connected = connection
         do {
             try await work()
+            guard connected == connection else { return false }
             if refreshAfter { await refresh() }
             return true
         } catch {
-            notice = error.localizedDescription
+            if connected == connection { notice = error.localizedDescription }
             return false
         }
     }
@@ -316,8 +361,15 @@ final class BoardModel {
         #endif
         guard let link else { throw BoardError(text: "Not connected to the Board") }
         let path = items.isEmpty ? path : query(path, items)
-        let data = try await link.call("GET", path, body: nil)
+        let data = try await readFromBoard(link, path)
         return try JSONDecoder().decode(type, from: data)
+    }
+
+    private func readFromBoard(_ link: any BoardLink, _ path: String) async throws -> Data {
+        let connected = connection
+        let data = try await link.call("GET", path, body: nil)
+        guard connected == connection else { throw CancellationError() }
+        return data
     }
 
     /// A time-out can leave a mutation in flight. The same form gets its original
@@ -391,10 +443,12 @@ final class BoardModel {
 
     func loadChiefPending() async throws {
         guard board.chief?.revisionProtocol == 1 else { throw BoardError(text: BoardError.updateChief) }
+        let connected = connection
         var pending = ChiefPending(suggestions: [], notesToCheck: [], nextOffset: nil)
         var offset = 0
         while true {
             let page = try await chiefRead(ChiefPending.self, "/v1/chief/pending", query: ["offset": String(offset)])
+            guard connected == connection else { return }
             pending.suggestions.append(contentsOf: page.suggestions)
             pending.notesToCheck.append(contentsOf: page.notesToCheck)
             guard let next = page.nextOffset else { break }
@@ -407,6 +461,11 @@ final class BoardModel {
     func askChief(_ question: String) async throws {
         let reply = try await chiefWrite(ChiefReply.self, "/v1/chief/ask", body: ["question": question])
         guard reply.ok == true else { throw BoardError(text: "The Board could not confirm the question") }
+    }
+
+    func scanChiefHistory() async throws -> ChiefHistory {
+        guard chiefEnabled else { throw BoardError(text: BoardError.chiefOff) }
+        return try await chiefRead(ChiefHistory.self, "/v1/chief/history/scan")
     }
 
     func estimateChiefLearning(_ choice: ChiefLearningChoice, names: [String]) async throws -> ChiefLearningOffer {
@@ -422,13 +481,16 @@ final class BoardModel {
     #if os(macOS)
     var canChangeClaudeKey: Bool {
         #if DEBUG
-        if sampleMode || ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES_CHIEF"] == "1" { return true }
+        if sampleMode { return true }
         #endif
         return (link as? DirectLink)?.relayed == false
     }
 
     func changeClaudeKey(_ key: String?) async throws {
         guard canChangeClaudeKey else { throw BoardError(text: "Use a direct Mac connection to change the Claude key") }
+        #if DEBUG
+        if sampleMode { throw BoardError(text: "Key changes are unavailable in sample mode") }
+        #endif
         let path = ChiefKeyRoute.path
         let ledger = chiefRequests
         let fingerprint = try ledger.fingerprint(board: address, method: key == nil ? "DELETE" : "PUT", path: path, body: Data((key ?? "").utf8))
@@ -469,7 +531,7 @@ final class BoardModel {
         case .board(let id): query("/v1/chat", ["with": id])
         case .thread(let at): query("/v1/thread", ["environment": at.environment, "thread": at.thread])
         }
-        return try JSONDecoder().decode(ChatView.self, from: try await link.call("GET", path, body: nil))
+        return try JSONDecoder().decode(ChatView.self, from: try await readFromBoard(link, path))
     }
 
     func say(_ target: ChatTarget, _ text: String, request: String, agent: Agent?, fresh: Bool) async throws {
@@ -491,114 +553,149 @@ final class BoardModel {
         }
     }
 
-    static func answerKey(_ need: Need) -> String { "\(need.id)|\(need.request)" }
+    nonisolated static func answerKey(_ need: Need) -> String { need.identity }
 
     func isUncertainAnswer(_ need: Need) -> Bool { uncertainAnswers.contains(Self.answerKey(need)) }
 
     func dismissAnswerNotice() { answerNotice = nil }
 
-    func retryUncertainAnswer(_ need: Need) {
-        uncertainAnswers.remove(Self.answerKey(need))
-        answerProblems.removeValue(forKey: need.id)
+    private var answerFile: URL { storageDirectory.appending(path: "uncertain-answers.json") }
+
+    private func loadAnswerMarks() {
+        let marks = try? JSONDecoder().decode([String: Set<String>].self, from: Data(contentsOf: answerFile))
+        uncertainAnswers = marks?[address] ?? []
     }
 
-    func answer(_ need: Need, _ answers: [String: Answer]) async throws {
+    private func recordAnswer(_ key: String, pending: Bool) throws {
+        #if DEBUG
+        if sampleMode { return }
+        #endif
+        var marks: [String: Set<String>] = [:]
+        do { marks = try JSONDecoder().decode([String: Set<String>].self, from: Data(contentsOf: answerFile)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile {}
+        if pending { marks[address, default: []].insert(key) }
+        else {
+            marks[address]?.remove(key)
+            if marks[address]?.isEmpty == true { marks.removeValue(forKey: address) }
+        }
+        try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(marks).write(to: answerFile, options: .atomic)
+    }
+
+    private func currentQuestion(_ shown: Need) -> Bool {
+        board.needs.contains { Self.answerKey($0) == Self.answerKey(shown) && $0.questions == shown.questions }
+    }
+
+    private func answer(_ need: Need, _ answers: [String: Answer]) async throws {
         struct Body: Encodable { var environment: String, thread: String, request: String, answers: [String: Answer] }
-        guard let at = need.thread else { return }
-        try await send("POST", "/v1/answer", Body(environment: at.environment, thread: at.thread, request: need.request, answers: answers))
+        #if DEBUG
+        if sampleMode { return }
+        #endif
+        guard let at = need.thread, let link else { throw BoardError(text: "Not connected to the Board", outcome: .refused) }
+        let body = try JSONEncoder().encode(Body(environment: at.environment, thread: at.thread, request: need.request, answers: answers))
+        let reply = try await link.call("POST", "/v1/answer", body: body)
+        guard try JSONDecoder().decode(ChiefReply.self, from: reply).ok == true else {
+            throw BoardError(text: "The Board could not confirm the answer", outcome: .unclear)
+        }
     }
 
     func submitAnswer(_ need: Need, _ answers: [String: Answer]) async {
         let key = Self.answerKey(need)
-        guard need.thread != nil,
-              pendingAnswers[need.id] == nil,
-              inflightSends[need.id] == nil,
-              !answeredRequests.contains(key),
-              !uncertainAnswers.contains(key) else { return }
-        answerProblems.removeValue(forKey: need.id)
-        let task = Task<Void, Never> { [weak self] in
-            guard let self else { return }
-            await self.runAnswerSend(need: need, answers: answers)
-        }
-        inflightSends[need.id] = task
-        await task.value
+        guard currentQuestion(need) else { answerNotice = "This question changed. Nothing was sent."; return }
+        guard need.thread != nil, Set(answers.keys) == Set(need.questions.map(\.id)), !answers.isEmpty,
+              pendingAnswers[key] == nil, inflightSends[key] == nil,
+              !answeredRequests.contains(key), !uncertainAnswers.contains(key) else { return }
+        answerProblems.removeValue(forKey: key)
+        await startAnswerSend(need, answers).value
     }
 
     func queueQuickAnswer(_ need: Need, option: Question.Option) {
         let key = Self.answerKey(need)
-        guard let quick = need.quickQuestion, need.thread != nil,
-              pendingAnswers[need.id] == nil, inflightSends[need.id] == nil,
+        guard currentQuestion(need) else { answerNotice = "This question changed. Nothing was sent."; return }
+        guard let quick = need.quickQuestion, quick.options.contains(option), need.thread != nil,
+              pendingAnswers[key] == nil, inflightSends[key] == nil,
               !answeredRequests.contains(key), !uncertainAnswers.contains(key) else { return }
-        answerProblems.removeValue(forKey: need.id)
+        answerProblems.removeValue(forKey: key)
         let started = now()
-        let pending = PendingAnswer(
-            needId: need.id, request: need.request, questionId: quick.question.id,
-            label: option.label, value: option.value ?? option.label,
-            started: started, deadline: started.addingTimeInterval(5)
-        )
-        pendingAnswers[need.id] = pending
-        answerTasks[need.id] = Task { [weak self] in
-            await self?.waitThenSendQuickAnswer(needId: need.id, expectedRequest: need.request)
+        pendingAnswers[key] = PendingAnswer(key: key, question: quick.question,
+            label: option.label, value: option.value ?? option.label, started: started, deadline: started.addingTimeInterval(5))
+        answerTasks[key] = Task { [weak self] in
+            guard let self else { return }
+            do { try await self.wait(self.answerDelay) } catch { return }
+            guard !Task.isCancelled else { return }
+            self.startQuickSend(need)
         }
     }
 
-    func undoQuickAnswer(_ needId: String) {
-        guard let pending = pendingAnswers[needId], !pending.sending else { return }
-        answerTasks.removeValue(forKey: needId)?.cancel()
-        pendingAnswers.removeValue(forKey: needId)
+    func undoQuickAnswer(_ key: String) {
+        guard let pending = pendingAnswers[key], !pending.sending else { return }
+        answerTasks.removeValue(forKey: key)?.cancel()
+        pendingAnswers.removeValue(forKey: key)
     }
 
     func flushPendingAnswersForBackground() async {
-        let queued = pendingAnswers.values.filter { !$0.sending }
-        for item in queued {
-            answerTasks.removeValue(forKey: item.needId)?.cancel()
-            startQuickSend(needId: item.needId, expectedRequest: item.request)
+        for item in Array(pendingAnswers.values) where !item.sending {
+            answerTasks.removeValue(forKey: item.key)?.cancel()
+            if let need = board.needs.first(where: { Self.answerKey($0) == item.key }) { startQuickSend(need) }
         }
-        let running = Array(inflightSends.values)
-        for task in running { await task.value }
+        for task in Array(inflightSends.values) { await task.value }
     }
 
-    private func waitThenSendQuickAnswer(needId: String, expectedRequest: String) async {
-        do { try await wait(answerDelay) } catch { return }
-        guard !Task.isCancelled else { return }
-        startQuickSend(needId: needId, expectedRequest: expectedRequest)
-    }
-
-    private func startQuickSend(needId: String, expectedRequest: String) {
-        guard var pending = pendingAnswers[needId], pending.request == expectedRequest, !pending.sending else { return }
-        answerTasks.removeValue(forKey: needId)
-        guard let current = board.needs.first(where: { $0.id == needId }), current.request == pending.request else {
-            pendingAnswers.removeValue(forKey: needId)
+    private func startQuickSend(_ shown: Need) {
+        let key = Self.answerKey(shown)
+        guard var pending = pendingAnswers[key], !pending.sending else { return }
+        answerTasks.removeValue(forKey: key)
+        guard currentQuestion(shown), shown.quickQuestion?.question == pending.question else {
+            pendingAnswers.removeValue(forKey: key)
             answerNotice = "This question changed. Nothing was sent."
             return
         }
         pending.sending = true
-        pendingAnswers[needId] = pending
-        let task = Task<Void, Never> { [weak self] in
-            guard let self else { return }
-            await self.runAnswerSend(need: current, answers: [pending.questionId: .one(pending.value)])
-        }
-        inflightSends[needId] = task
+        pendingAnswers[key] = pending
+        _ = startAnswerSend(shown, [pending.question.id: .one(pending.value)])
     }
 
-    private func runAnswerSend(need: Need, answers: [String: Answer]) async {
-        let key = Self.answerKey(need)
-        defer { inflightSends.removeValue(forKey: need.id) }
+    private func startAnswerSend(_ need: Need, _ answers: [String: Answer]) -> Task<Void, Never> {
+        let key = Self.answerKey(need), connected = connection
+        let task = Task<Void, Never> { [weak self] in
+            await self?.runAnswerSend(need: need, answers: answers, key: key, connected: connected)
+        }
+        inflightSends[key] = task
+        return task
+    }
+
+    private func runAnswerSend(need: Need, answers: [String: Answer], key: String, connected: Int) async {
+        guard connected == connection, !Task.isCancelled else { return }
+        defer {
+            if connected == connection { inflightSends.removeValue(forKey: key) }
+        }
+        guard currentQuestion(need) else {
+            pendingAnswers.removeValue(forKey: key)
+            answerNotice = "This question changed. Nothing was sent."
+            return
+        }
+        do { try recordAnswer(key, pending: true) } catch {
+            pendingAnswers.removeValue(forKey: key)
+            answerProblems[key] = "The answer could not be recorded. Nothing was sent."
+            return
+        }
         do {
             try await answer(need, answers)
-            guard !Task.isCancelled else { return }
-            pendingAnswers.removeValue(forKey: need.id)
-            answerProblems.removeValue(forKey: need.id)
+            guard connected == connection, !Task.isCancelled else { return }
+            try? recordAnswer(key, pending: false)
+            pendingAnswers.removeValue(forKey: key)
+            answerProblems.removeValue(forKey: key)
             uncertainAnswers.remove(key)
             answeredRequests.insert(key)
             board.needs.removeAll { Self.answerKey($0) == key }
             await refresh()
-        } catch is CancellationError {
-            pendingAnswers.removeValue(forKey: need.id)
         } catch {
-            pendingAnswers.removeValue(forKey: need.id)
-            if let boardError = error as? BoardError, boardError.refused {
-                answerProblems[need.id] = boardError.localizedDescription
+            guard connected == connection else { return }
+            pendingAnswers.removeValue(forKey: key)
+            if let boardError = error as? BoardError,
+               boardError.outcome == .refused || (boardError.outcome == nil && boardError.refused && boardError.status != 400) {
+                try? recordAnswer(key, pending: false)
+                answerProblems[key] = boardError.localizedDescription
             } else {
                 uncertainAnswers.insert(key)
             }
@@ -606,16 +703,11 @@ final class BoardModel {
     }
 
     private func reconcilePendingAnswers() {
-        let liveKeys = Set(board.needs.map(Self.answerKey))
-        answeredRequests.formIntersection(liveKeys)
-        uncertainAnswers.formIntersection(liveKeys)
-        for (id, pending) in pendingAnswers where !pending.sending {
-            let current = board.needs.first { $0.id == id }
-            if current?.request != pending.request {
-                answerTasks.removeValue(forKey: id)?.cancel()
-                pendingAnswers.removeValue(forKey: id)
-                answerNotice = "This question changed. Nothing was sent."
-            }
+        for (key, pending) in pendingAnswers where !pending.sending {
+            if board.needs.contains(where: { Self.answerKey($0) == key && $0.quickQuestion?.question == pending.question }) { continue }
+            answerTasks.removeValue(forKey: key)?.cancel()
+            pendingAnswers.removeValue(forKey: key)
+            answerNotice = "This question changed. Nothing was sent."
         }
     }
 
@@ -648,13 +740,16 @@ final class BoardModel {
         if sampleMode { return SampleBoard.devices }
         #endif
         guard let link else { return [] }
-        return try JSONDecoder().decode([String].self, from: try await link.call("GET", "/v1/devices", body: nil))
+        return try JSONDecoder().decode([String].self, from: try await readFromBoard(link, "/v1/devices"))
     }
 
     /// A one-time code for another Mac or iPhone.
     func newCode() async throws -> String {
         guard let link else { throw BoardError(text: "Not connected to the Board") }
-        return try JSONDecoder().decode([String: String].self, from: try await link.call("POST", "/v1/code", body: Data("{}".utf8)))["code"] ?? ""
+        let connected = connection
+        let data = try await link.call("POST", "/v1/code", body: Data("{}".utf8))
+        guard connected == connection else { throw CancellationError() }
+        return try JSONDecoder().decode([String: String].self, from: data)["code"] ?? ""
     }
 
     func forget(_ device: String) async throws { try await send("POST", "/v1/forget", ["with": device]) }
@@ -663,8 +758,34 @@ final class BoardModel {
     func readDesign(_ project: Project) async throws { try await send("POST", "/v1/design", ["project": project.id]) }
     func create(_ project: NewProject) async throws { try await send("POST", "/v1/projects", project) }
     func save(_ settings: BoardSettings) async throws {
+        let connected = connection
         try await send("PUT", "/v1/settings", settings)
-        board.settings = settings
+        guard connected == connection else { return }
+        refreshNumber += 1
+        board.settings.chatAgent = settings.chatAgent
+        board.settings.summaryAgent = settings.summaryAgent
+        board.settings.autoSummaries = settings.autoSummaries
+    }
+
+    func saveLatestSettings(_ settings: BoardSettings) {
+        nextSettings = settings
+        guard settingsTask == nil else { return }
+        let connected = connection
+        settingsTask = Task {
+            while connected == connection, let next = nextSettings {
+                nextSettings = nil
+                settingsProblem = nil
+                do { try await save(next) }
+                catch {
+                    guard connected == connection else { return }
+                    if nextSettings != nil { continue }
+                    await refresh()
+                    guard connected == connection else { return }
+                    if nextSettings == nil { settingsProblem = error.localizedDescription }
+                }
+            }
+            if connected == connection { settingsTask = nil }
+        }
     }
 
     func save(_ library: Library) async throws {

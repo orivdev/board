@@ -212,7 +212,7 @@ struct ChiefView: View {
             if let brief = chief.brief, let headline = brief.headline, !headline.text.isEmpty {
                 let thenLines = (brief.needs + brief.moved).filter { !$0.text.isEmpty }
                 let allStatements = [headline] + thenLines + (brief.risk.map { [$0] } ?? [])
-                let sources = allStatements.flatMap { $0.evidence.map(\.readable).filter { !$0.isEmpty } }
+                let visibleCount = width >= 700 ? 3 : 4
 
                 VStack(alignment: .leading, spacing: 12) {
                     if width >= 700 {
@@ -220,7 +220,7 @@ struct ChiefView: View {
                             briefColumn("First", tone: Look.brand, lines: [headline.text], lead: true).frame(maxWidth: .infinity, alignment: .leading)
                             if !thenLines.isEmpty {
                                 Rectangle().fill(Look.lineStrong).frame(width: 0.5)
-                                briefColumn("Then", tone: Look.ink3, lines: thenLines.prefix(3).map(\.text)).frame(maxWidth: .infinity, alignment: .leading)
+                                briefColumn("Then", tone: Look.ink3, lines: thenLines.prefix(visibleCount).map(\.text)).frame(maxWidth: .infinity, alignment: .leading)
                             }
                             if let risk = brief.risk, !risk.text.isEmpty {
                                 Rectangle().fill(Look.lineStrong).frame(width: 0.5)
@@ -233,7 +233,7 @@ struct ChiefView: View {
                             briefColumn("First", tone: Look.brand, lines: [headline.text], lead: true)
                             if !thenLines.isEmpty {
                                 Rectangle().fill(Look.lineStrong).frame(height: 0.5)
-                                briefColumn("Then", tone: Look.ink3, lines: thenLines.prefix(4).map(\.text))
+                                briefColumn("Then", tone: Look.ink3, lines: thenLines.prefix(visibleCount).map(\.text))
                             }
                             if let risk = brief.risk, !risk.text.isEmpty {
                                 Rectangle().fill(Look.lineStrong).frame(height: 0.5)
@@ -242,18 +242,13 @@ struct ChiefView: View {
                         }
                     }
 
-                    if !sources.isEmpty {
-                        Rectangle().fill(Look.line).frame(height: 0.5)
-                        DisclosureGroup("Sources") {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(Array(sources.enumerated()), id: \.offset) { _, line in
-                                    Text(verbatim: line).font(Look.small).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
-                        }
-                        .font(Look.secondary).foregroundStyle(Look.ink3)
+                    if thenLines.count > visibleCount {
+                        DisclosureGroup("Show more") {
+                            briefColumn("Also", tone: Look.ink3, lines: thenLines.dropFirst(visibleCount).map(\.text))
+                                .padding(.top, 4)
+                        }.font(Look.secondary).foregroundStyle(Look.ink3)
                     }
+                    ChiefStatementSources(statements: allStatements)
                 }
                 .tonalBand()
             } else {
@@ -328,6 +323,10 @@ struct ChiefView: View {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12, alignment: .top), GridItem(.flexible(), spacing: 12, alignment: .top)], spacing: 12) {
                             ForEach(ideas) { ChiefSuggestionRow(suggestion: $0) { lastDecision = $0 }.focusCard() }
                             ForEach(notesList) { ChiefStandaloneNoteCard(note: $0).focusCard() }
+                        }
+                        let groups = Dictionary(grouping: notesList, by: \.scope)
+                        ForEach(groups.keys.filter { (groups[$0]?.count ?? 0) > 1 }.sorted(), id: \.self) { scope in
+                            ChiefNotesGroup(name: chiefScope(scope, model), notes: groups[scope] ?? [], showsCards: false)
                         }
                     } else {
                         ForEach(ideas) { ChiefSuggestionRow(suggestion: $0) { lastDecision = $0 }.focusCard() }
@@ -417,7 +416,10 @@ struct ChiefSuggestionRow: View {
 
     private struct Editor: Identifiable { let id = UUID(); let shown: ChiefSuggestion; let declining: Bool }
     private var action: String { suggestion.message ? "Send" : "Add task" }
-    private var session: Session? { model.project(suggestion.project)?.sessions.first { $0.at == suggestion.session } }
+    private var session: Session? { chat(for: suggestion) }
+    private func chat(for shown: ChiefSuggestion) -> Session? {
+        model.project(shown.project)?.sessions.first { $0.at == shown.session }
+    }
     private var projectName: String { chiefScope(suggestion.project, model) }
 
     var body: some View {
@@ -430,9 +432,10 @@ struct ChiefSuggestionRow: View {
                     Text(suggestion.message ? "Message" : "Task").font(Look.small).foregroundStyle(Look.ink3)
                 }
                 Text(verbatim: suggestion.title).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
-                if suggestion.message {
-                    if !suggestion.reason.isEmpty { Text(verbatim: suggestion.reason).font(Look.secondary).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true) }
-                } else {
+                if !suggestion.reason.isEmpty {
+                    Text(verbatim: suggestion.reason).font(Look.secondary).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
+                }
+                if !suggestion.message {
                     Text(model.project(suggestion.project) == nil ? "Project no longer listed" : "Adds a task to \(projectName)")
                         .font(Look.secondary).foregroundStyle(Look.ink3)
                 }
@@ -500,7 +503,9 @@ struct ChiefSuggestionRow: View {
                 title: item.declining ? "Decline suggestion" : "Edit suggestion",
                 field: item.declining ? "Reason (optional)" : item.shown.message ? "Message" : "Task title",
                 action: item.declining ? "Decline" : item.shown.message ? "Send" : "Add task",
-                text: $draft, optional: item.declining, busy: sending || !model.chiefEnabled, problem: status
+                text: $draft, optional: item.declining, busy: sending || !model.chiefEnabled, problem: status,
+                destination: item.declining || !item.shown.message ? nil : chat(for: item.shown).map { "To chat: \($0.title), \(agentName($0.agent))" },
+                targetMissing: !item.declining && item.shown.message && chat(for: item.shown) == nil
             ) {
                 if item.declining { decide("decline", shown: item.shown, reason: draft) }
                 else { decide("approve", shown: item.shown, text: draft) }
@@ -510,16 +515,20 @@ struct ChiefSuggestionRow: View {
 
     private func decide(_ action: String, shown: ChiefSuggestion, text: String? = nil, reason: String? = nil) {
         guard !sending, model.chiefEnabled else { return }
+        if action == "approve", shown.message, chat(for: shown) == nil { status = "This chat is no longer listed"; return }
         sending = true; status = ""
         Task {
             defer { sending = false }
             do {
                 let answer = try await model.decideChief(action, shown: shown, text: text, reason: reason)
-                if answer.unresolved {
-                    status = answer.reason.isEmpty ? "The Board could not confirm whether this was already carried out." : answer.reason
-                } else {
+                if let confirmation = answer.confirmation(for: shown) {
                     editor = nil
-                    result(action == "decline" ? "Declined: \(shown.title)." : shown.message ? "Sent to chat." : "Added to tasks.")
+                    result(confirmation)
+                } else if !answer.reason.isEmpty {
+                    status = answer.reason
+                } else {
+                    status = answer.unresolved ? "The Board could not confirm whether this was already carried out."
+                        : "The Board did not approve this suggestion."
                 }
             } catch { status = error.localizedDescription }
         }
@@ -529,13 +538,18 @@ struct ChiefSuggestionRow: View {
 struct ChiefTextSheet: View {
     var title: String; var field: String; var action: String
     @Binding var text: String
-    var optional = false; var busy = false; var problem = ""; var save: () -> Void
+    var optional = false; var busy = false; var problem = ""
+    var destination: String?
+    var targetMissing = false
+    var save: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
                 if !problem.isEmpty { Text(problem).foregroundStyle(Look.warn) }
+                if let destination { Label(destination, systemImage: "bubble.left").foregroundStyle(Look.ink2) }
+                else if targetMissing { Text("This chat is no longer listed").foregroundStyle(Look.warn) }
                 TextField(field, text: $text, axis: .vertical).lineLimit(3...10).disabled(busy)
             }
             .formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
@@ -543,7 +557,7 @@ struct ChiefTextSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(action, action: save).disabled(busy || (!optional && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    Button(action, action: save).disabled(busy || targetMissing || (!optional && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
         }
@@ -576,12 +590,12 @@ struct ChiefAskView: View {
                     answerBlock(first).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if answers.count > 1 {
-                    OpenList { ForEach(Array(answers.dropFirst().prefix(5).enumerated()), id: \.offset) { _, ans in answerBlock(ans) } }
+                    OpenList { ForEach(Array(answers.dropFirst().prefix(9).enumerated()), id: \.offset) { _, ans in answerBlock(ans) } }
                 }
             } else {
                 Text("Ask the Chief").font(Look.heading).foregroundStyle(Look.ink)
                 askBar
-                OpenList { ForEach(Array(answers.prefix(6).enumerated()), id: \.offset) { _, ans in answerBlock(ans) } }
+                OpenList { ForEach(Array(answers.prefix(10).enumerated()), id: \.offset) { _, ans in answerBlock(ans) } }
             }
         }
         .onChange(of: answers.first?.at) { _, _ in queued = false }
@@ -604,24 +618,13 @@ struct ChiefAskView: View {
 
     private func answerBlock(_ answer: ChiefAnswer) -> some View {
         let lines = ([answer.headline].compactMap(\.self) + answer.points).filter { !$0.text.isEmpty }
-        let sources = lines.flatMap { $0.evidence.map(\.readable).filter { !$0.isEmpty } }
         return VStack(alignment: .leading, spacing: 5) {
             if !answer.question.isEmpty { Text(verbatim: answer.question).font(Look.body.weight(.semibold)).foregroundStyle(Look.ink) }
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 Text(verbatim: line.text).font(Look.secondary).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                if !sources.isEmpty {
-                    DisclosureGroup("Sources") {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(sources.enumerated()), id: \.offset) { _, line in
-                                Text(verbatim: line).font(Look.small).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
-                    }
-                    .font(Look.small).foregroundStyle(Look.ink3)
-                }
+                ChiefStatementSources(statements: lines)
                 Spacer(minLength: 8)
                 if answer.at > 0 { Ago(at: answer.at) }
             }
@@ -629,16 +632,40 @@ struct ChiefAskView: View {
     }
 
     private func ask() {
-        let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = question
+        let text = shown.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending, !text.isEmpty, model.chiefEnabled else { return }
         sending = true
         Task {
             let sent = await model.attempt(refreshAfter: false) { try await model.askChief(text) }
             if sent {
-                if question.trimmingCharacters(in: .whitespacesAndNewlines) == text { question = "" }
+                if question == shown { question = "" }
                 queued = true
             }
             sending = false
+        }
+    }
+}
+
+
+private struct ChiefStatementSources: View {
+    var statements: [ChiefStatement]
+
+    var body: some View {
+        let cited = statements.filter { $0.evidence.contains { !$0.readable.isEmpty } }
+        if !cited.isEmpty {
+            DisclosureGroup("Sources") {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(cited.enumerated()), id: \.offset) { _, statement in
+                        Text(statement.text).font(Look.small.weight(.semibold)).foregroundStyle(Look.ink)
+                        ForEach(Array(statement.evidence.enumerated()), id: \.offset) { _, source in
+                            if !source.readable.isEmpty {
+                                Text(source.readable).font(Look.small).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
+            }.font(Look.secondary).foregroundStyle(Look.ink3)
         }
     }
 }
