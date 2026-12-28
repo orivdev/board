@@ -79,14 +79,19 @@ struct DayStrip: View {
         return GeometryReader { space in
             let lead = label + 10
             let width = max(1, space.size.width - lead)
-            ForEach(Array(stride(from: 0, to: Int(total.rounded(.up)), by: step)), id: \.self) { hour in
-                let x = Double(hour) / total * width
-                if x < width - 48 {
-                    Text(Look.clock(from.addingTimeInterval(Double(hour) * 3600)))
-                        .fixedSize().position(x: lead + max(16, x), y: 8)
+            ZStack(alignment: .leading) {
+                Text(Look.clock(from)).fixedSize().padding(.leading, lead)
+                ForEach(Array(stride(from: step, to: Int(total.rounded(.up)), by: step)), id: \.self) { hour in
+                    let x = Double(hour) / total * width
+                    if x > 58, x < width - 58 {
+                        Text(Look.clock(from.addingTimeInterval(Double(hour) * 3600)))
+                            .fixedSize().position(x: lead + x, y: 8)
+                    }
                 }
+                Text("Now").fontWeight(.semibold).foregroundStyle(Look.ink).fixedSize()
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            Text("Now").fontWeight(.semibold).foregroundStyle(Look.ink).fixedSize().position(x: lead + width - 12, y: 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
         .font(Look.small).foregroundStyle(Look.ink3).monospacedDigit()
         .frame(height: 16).padding(.top, 5).accessibilityHidden(true)

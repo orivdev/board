@@ -474,7 +474,8 @@ enum SampleBoard {
 
     private static func sampleChief(state: State, now: Double) -> ChiefSnapshot? {
         let briefDate = Calendar.current.date(bySettingHour: 8, minute: 2, second: 0, of: now.date) ?? now.date
-        let tomorrowDate = Calendar.current.date(byAdding: .day, value: 1, to: briefDate) ?? now.date
+        let scheduledDate = Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: now.date) ?? now.date
+        let tomorrowDate = Calendar.current.date(byAdding: .day, value: 1, to: scheduledDate) ?? now.date
         let nextTryDate = Calendar.current.date(bySettingHour: 14, minute: 50, second: 0, of: now.date) ?? now.date
         let briefAt = briefDate.timeIntervalSince1970
         let tomorrow = tomorrowDate.timeIntervalSince1970

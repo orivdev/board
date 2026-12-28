@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ChatScreen: View {
     @Environment(BoardModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
     var target: ChatTarget
     var title: String
     #if DEBUG
@@ -67,6 +68,7 @@ struct ChatScreen: View {
             .defaultScrollAnchor(.top, for: .alignment)
             .scrollDismissesKeyboard(.interactively)
             #if os(iOS)
+            .scrollEdgeEffectStyle(.hard, for: .top)
             .scrollEdgeEffectStyle(.soft, for: .bottom)
             #endif
             #if os(macOS)
@@ -81,6 +83,7 @@ struct ChatScreen: View {
         .navigationTitle(title).toolbarTitleDisplayModeInline()
         #if os(iOS)
         .navigationSubtitle(isBoardChat ? "\(agentName(shownAgent.instanceId)) answers" : "")
+        .toolbarColorScheme(scheme, for: .navigationBar)
         .toolbar { if isBoardChat { ToolbarItem(placement: .primaryAction) { agentMenu } } }
         #endif
         .task(id: target) {

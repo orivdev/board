@@ -42,10 +42,10 @@ struct ChiefStandaloneNoteCard: View {
             }
             ChiefButtons {
                 #if os(iOS)
-                Button { change(.note("keep", shown: note)) } label: { Text("Keep").frame(minWidth: 74, minHeight: 34) }
+                Button { change(.note("keep", shown: note)) } label: { Text("Keep").frame(minWidth: 74, minHeight: 35) }
                     .mainButton().accessibilityLabel("Keep note: \(note.text)")
-                Button { editing = note } label: { Text("Edit").frame(minWidth: 52, minHeight: 30) }
-                    .secondaryButton().controlSize(.large).accessibilityLabel("Edit note: \(note.text)")
+                Button { editing = note } label: { Text("Edit").frame(minWidth: 52, minHeight: 31) }
+                    .secondaryButton().accessibilityLabel("Edit note: \(note.text)")
                 #else
                 Button("Keep") { change(.note("keep", shown: note)) }.mainButton().accessibilityLabel("Keep note: \(note.text)")
                 Button("Edit") { editing = note }.secondaryButton().controlSize(.large).accessibilityLabel("Edit note: \(note.text)")
@@ -191,7 +191,7 @@ struct ChiefBrainView: View {
                 Text("Lessons").tag("lessons")
                 ForEach(model.board.projects) { Text($0.name).tag($0.id) }
             }
-            .labelsHidden()
+            .labelsHidden().tint(Look.ink)
             #endif
         }
     }
@@ -308,7 +308,7 @@ private struct ChiefMemoryEditor: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 540, minHeight: 340)
+        .frame(minWidth: 460, idealWidth: 540, minHeight: 350)
         #endif
         .interactiveDismissDisabled(busy)
     }

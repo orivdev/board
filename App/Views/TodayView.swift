@@ -39,7 +39,8 @@ struct TodayView: View {
         Screen(
             title: heading,
             lede: needs.isEmpty ? "Your agents are working quietly." : nil,
-            barTitle: Date.now.formatted(.dateTime.weekday(.wide).day().month(.wide))
+            barTitle: Date.now.formatted(.dateTime.weekday(.wide).day().month(.wide)),
+            topNote: Date.now.formatted(.dateTime.weekday(.wide).day().month(.wide))
         ) {
             ProblemBar()
             if let notice = model.answerNotice {
@@ -244,22 +245,27 @@ struct NeedRow: View {
         }
     }
 
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            if showsProject, let name = model.project(need.project)?.name {
+                ProjectDot(name: name)
+                Text(name).font(Look.secondary.weight(.semibold)).foregroundStyle(Look.ink2)
+            }
+            Tag(badge.0, tone: badge.1)
+            Spacer(minLength: 0)
+        }
+    }
+
     private var standardRow: some View {
         let pending = model.pendingAnswers[need.id]
         let uncertain = model.isUncertainAnswer(need)
         let problem = model.answerProblems[need.id]
         let quick = need.quickQuestion
         let session = model.project(need.project)?.sessions.first { $0.at == need.thread }
+        let inlineHeader = wide && (pending != nil || (quick != nil && !expandedQuick && !uncertain))
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                if showsProject, let name = model.project(need.project)?.name {
-                    ProjectDot(name: name)
-                    Text(name).font(Look.secondary.weight(.semibold)).foregroundStyle(Look.ink2)
-                }
-                Tag(badge.0, tone: badge.1)
-                Spacer(minLength: 0)
-            }
+            if !inlineHeader { headerRow }
 
             if let pending {
                 undoContent(pending)
@@ -306,6 +312,7 @@ struct NeedRow: View {
             if wide {
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 8) {
+                        headerRow
                         Text(prompt).font(Look.name).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
                         Bar(part: pending.sending ? 1 : fraction, color: Look.brandFill, height: 3)
                     }
@@ -340,6 +347,7 @@ struct NeedRow: View {
         if wide {
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
+                    headerRow
                     Text(quick.question.question).font(Look.name).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
                     writeLink
                 }
@@ -358,13 +366,13 @@ struct NeedRow: View {
     @ViewBuilder private func quickButtons(_ quick: (question: Question, options: [Question.Option]), fullWidth: Bool) -> some View {
         #if os(iOS)
         Button { model.queueQuickAnswer(need, option: quick.options[0]) } label: {
-            Text(quick.options[0].label).frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+            Text(quick.options[0].label).frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 35)
         }
         .mainButton()
         Button { model.queueQuickAnswer(need, option: quick.options[1]) } label: {
-            Text(quick.options[1].label).frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+            Text(quick.options[1].label).frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 35)
         }
-        .secondaryButton().controlSize(.large)
+        .secondaryButton()
         #else
         Button(quick.options[0].label) { model.queueQuickAnswer(need, option: quick.options[0]) }.mainButton()
         Button(quick.options[1].label) { model.queueQuickAnswer(need, option: quick.options[1]) }.secondaryButton().controlSize(.large)
@@ -419,7 +427,7 @@ struct NeedRow: View {
                 if let session {
                     #if os(iOS)
                     NavigationLink(value: session) {
-                        Text(need.kind == "reply" ? "Reply" : "Open").frame(maxWidth: .infinity, minHeight: 34)
+                        Text(need.kind == "reply" ? "Reply" : "Open").frame(maxWidth: .infinity, minHeight: 35)
                     }
                     .mainButton()
                     #else
@@ -433,19 +441,19 @@ struct NeedRow: View {
     @ViewBuilder private func taskButtons(project: Project, item: WorkItem, session: Session?, fullWidth: Bool) -> some View {
         #if os(iOS)
         Button { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } } label: {
-            Text("Mark as done").frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+            Text("Mark as done").frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 35)
         }
         .mainButton()
         if let session {
             NavigationLink(value: session) {
-                Text("Open chat").frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+                Text("Open chat").frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 35)
             }
-            .secondaryButton().controlSize(.large)
+            .secondaryButton()
         } else if showsProject {
             NavigationLink(value: Spot.project(project.id)) {
-                Text("Open project").frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
+                Text("Open project").frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 35)
             }
-            .secondaryButton().controlSize(.large)
+            .secondaryButton()
         }
         #else
         Button("Mark as done") { withAnimation(.snappy) { model.change(project, "state", item, state: "done") } }.mainButton()
@@ -478,7 +486,7 @@ struct NeedRow: View {
             }
         } label: {
             #if os(iOS)
-            Text("Send answer").frame(maxWidth: wide ? nil : .infinity, minHeight: 34)
+            Text("Send answer").frame(maxWidth: wide ? nil : .infinity, minHeight: 35)
             #else
             Text("Send answer")
             #endif

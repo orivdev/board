@@ -92,6 +92,14 @@ enum Look {
     #endif
 
     static func clock(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
+
+    static func upcoming(_ date: Date) -> String {
+        let time = clock(date)
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return time }
+        if cal.isDateInTomorrow(date) { return "\(time) tomorrow" }
+        return "\(time) \(date.formatted(.dateTime.weekday(.wide)))"
+    }
 }
 
 extension Color {
@@ -123,8 +131,17 @@ private struct RaisedSurface: ViewModifier {
 }
 
 extension View {
-    func mainButton() -> some View { buttonStyle(.glassProminent).tint(Look.brandFill).controlSize(.large) }
-    func secondaryButton() -> some View { foregroundStyle(Look.ink).buttonStyle(.glass) }
+    func mainButton() -> some View {
+        #if os(iOS)
+        fontWeight(.semibold).buttonStyle(.glassProminent).tint(Look.brandFill).buttonBorderShape(.capsule).controlSize(.regular)
+        #else
+        fontWeight(.semibold).buttonStyle(.glassProminent).tint(Look.brandFill).buttonBorderShape(.capsule).controlSize(.large)
+        #endif
+    }
+
+    func secondaryButton() -> some View {
+        foregroundStyle(Look.ink).fontWeight(.semibold).buttonStyle(.glass).buttonBorderShape(.capsule)
+    }
 
     func focusCard(padding: CGFloat = 18) -> some View {
         self.padding(padding).frame(maxWidth: .infinity, alignment: .leading).modifier(RaisedSurface(radius: Look.cardRadius))
@@ -156,6 +173,7 @@ struct Screen<Content: View, Trailing: View>: View {
     var title: String
     var lede: String?
     var barTitle: String?
+    var topNote: String?
     var backTitle: String?
     var width: CGFloat = 880
     var wideCap = true
@@ -167,12 +185,13 @@ struct Screen<Content: View, Trailing: View>: View {
     @State private var availableWidth: CGFloat = 0
     @State private var scrolled = false
 
-    init(title: String, lede: String? = nil, barTitle: String? = nil, backTitle: String? = nil,
+    init(title: String, lede: String? = nil, barTitle: String? = nil, topNote: String? = nil, backTitle: String? = nil,
          width: CGFloat = 880, wideCap: Bool = true, centered: Bool = false, barred: Bool = false,
          @ViewBuilder content: () -> Content, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
         self.title = title
         self.lede = lede
         self.barTitle = barTitle
+        self.topNote = topNote
         self.backTitle = backTitle
         self.width = width
         self.wideCap = wideCap
@@ -236,6 +255,14 @@ struct Screen<Content: View, Trailing: View>: View {
         .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > 44 } action: { _, past in scrolled = past }
         .navigationTitle(scrolled ? (barTitle ?? title) : "")
         .toolbarTitleDisplayModeInline()
+        .toolbar {
+            if let topNote, !topNote.isEmpty, !scrolled {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(topNote).font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink2).monospacedDigit().fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
         #endif
         .scrollContentBackground(.hidden)
         .background(Look.canvas.ignoresSafeArea())
@@ -393,22 +420,28 @@ struct LabeledRow<Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(Look.body).foregroundStyle(Look.ink)
+                Text(title).font(Look.body).foregroundStyle(Look.ink).fixedSize(horizontal: false, vertical: true)
                 if let note, !note.isEmpty { Text(note).font(Look.small).foregroundStyle(Look.ink3) }
             }
-            Spacer(minLength: 12)
-            trailing
+            Spacer(minLength: 8)
+            trailing.layoutPriority(1)
         }
     }
 }
 
-extension LabeledRow where Trailing == Text {
+struct ValueText: View {
+    var value: String
+    var monospaced = false
+    var body: some View {
+        Text(value).font(monospaced ? Look.mono : Look.secondary).foregroundStyle(Look.ink2).monospacedDigit().lineLimit(1)
+    }
+}
+
+extension LabeledRow where Trailing == ValueText {
     init(_ title: String, value: String, monospaced: Bool = false) {
-        self.init(title) {
-            Text(value).font(monospaced ? Look.mono : Look.secondary).foregroundStyle(Look.ink2).monospacedDigit()
-        }
+        self.init(title) { ValueText(value: value, monospaced: monospaced) }
     }
 }
 
@@ -559,6 +592,15 @@ struct Ago: View {
 func agentName(_ id: String) -> String {
     switch id {
     case "claudeAgent", "claude": "Claude Code"
+    case "codex": "Codex"
+    case "antigravity": "Antigravity"
+    default: id
+    }
+}
+
+func shortAgentName(_ id: String) -> String {
+    switch id {
+    case "claudeAgent", "claude": "Claude"
     case "codex": "Codex"
     case "antigravity": "Antigravity"
     default: id

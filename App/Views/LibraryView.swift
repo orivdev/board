@@ -202,25 +202,29 @@ struct NewProjectView: View {
                                 Picker("Tools and technologies", selection: $new.stack) {
                                     Text("Decide later").tag(Stack?.none)
                                     ForEach(library.stacks) { Text($0.name).tag(Optional($0)) }
-                                }.labelsHidden()
+                                }.labelsHidden().tint(Look.ink).fixedSize()
                             }
                             LabeledRow("Design system") {
                                 Picker("Design system", selection: $new.design) {
                                     Text("Decide later").tag(SavedDesign?.none)
                                     ForEach(library.designs) { Text($0.name).tag(Optional($0)) }
-                                }.labelsHidden()
+                                }.labelsHidden().tint(Look.ink).fixedSize()
                             }
                             LabeledRow("Machine") {
                                 Picker("Machine", selection: $new.environment) {
                                     ForEach(model.board.machines.filter { $0.state != "away" }) { Text($0.name).tag($0.environment) }
-                                }.labelsHidden()
+                                }.labelsHidden().tint(Look.ink).fixedSize()
                             }
                             LabeledRow("Agent") {
                                 Picker("Agent", selection: $new.agent) {
                                     ForEach(model.board.agents) { choice in
+                                        #if os(iOS)
+                                        ForEach(choice.models) { Text("\(shortAgentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
+                                        #else
                                         ForEach(choice.models) { Text("\(agentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
+                                        #endif
                                     }
-                                }.labelsHidden()
+                                }.labelsHidden().tint(Look.ink).fixedSize()
                             }
                             SwitchRow(title: "Start building straight away", note: "Opens a first session from your goal", isOn: $new.start, disabled: new.goal.isEmpty)
                         }

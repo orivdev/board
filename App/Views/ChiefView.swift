@@ -72,7 +72,7 @@ struct ChiefView: View {
 
     var body: some View {
         if let chief = model.board.chief {
-            Screen(title: "Chief of staff") {
+            Screen(title: "Chief of staff", topNote: topNote(chief)) {
                 ProblemBar()
                 if !chief.on {
                     off(chief)
@@ -104,6 +104,16 @@ struct ChiefView: View {
         }
     }
 
+    private func nextLine(_ chief: ChiefSnapshot) -> String? {
+        guard chief.state != "working", let next = chief.nextBrief ?? chief.nextWake, next > 0 else { return nil }
+        return chief.lastProblem.isEmpty ? "Next brief \(Look.upcoming(next.date))" : "Next try \(Look.upcoming(next.date))"
+    }
+
+    private func topNote(_ chief: ChiefSnapshot) -> String? {
+        if !chief.on { return "Off" }
+        return nextLine(chief)
+    }
+
     @ViewBuilder private func headerMeta(_ chief: ChiefSnapshot) -> some View {
         #if os(macOS)
         HStack(spacing: 14) {
@@ -111,9 +121,7 @@ struct ChiefView: View {
                 Text("Off")
             } else {
                 if let at = chief.brief?.at, at > 0 { Text("Written \(Look.clock(at.date))") }
-                if chief.state != "working", let next = chief.nextBrief ?? chief.nextWake, next > 0 {
-                    Text(chief.lastProblem.isEmpty ? "Next brief \(Look.clock(next.date))" : "Next try \(Look.clock(next.date))")
-                }
+                if let next = nextLine(chief) { Text(next) }
             }
         }
         .font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink3).monospacedDigit().padding(.top, 6)
@@ -137,36 +145,57 @@ struct ChiefView: View {
                     .font(Look.body).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
                 Text("\(chief.whoPays == "key" ? "Uses your Claude API key." : "Uses your Claude plan.") Up to \(chief.dailyRuns) checks or \(chiefCost(chief.dailyDollars)) a day at your current limits.")
                     .font(Look.secondary).foregroundStyle(Look.ink3).monospacedDigit()
+                #if os(iOS)
+                VStack(spacing: 10) {
+                    Button { switchOn() } label: {
+                        Text("Switch on the Chief").frame(maxWidth: .infinity, minHeight: 35)
+                    }
+                    .mainButton().disabled(changing)
+                    NavigationLink(value: Spot.chiefSettings) {
+                        Text("Chief settings").frame(maxWidth: .infinity, minHeight: 35)
+                    }
+                    .secondaryButton()
+                }
+                .padding(.top, 2)
+                #else
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) { offButtons }
                     VStack(alignment: .leading, spacing: 10) { offButtons }
                 }
                 .padding(.top, 2)
+                #endif
             }
             .focusCard(padding: 22)
 
-            let columns = width >= 660 ? Array(repeating: GridItem(.flexible(), spacing: 28, alignment: .top), count: 3)
-                : [GridItem(.flexible(), alignment: .top)]
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
-                offPoint("Daily brief", "Summarises what needs you first, what stalled, and upcoming risks.")
-                offPoint("You stay in charge", "Every chat message, task, and note waits for your tap before anything runs.")
-                offPoint("Strict daily limits", "Pauses until tomorrow if it reaches your check or spending cap.")
+            if width >= 660 {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 28, alignment: .topLeading), count: 3), alignment: .leading, spacing: 16) {
+                    offPoint("Daily brief", "Summarises what needs you first, what stalled, and upcoming risks.")
+                    offPoint("You stay in charge", "Every chat message, task, and note waits for your tap before anything runs.")
+                    offPoint("Strict daily limits", "Pauses until tomorrow if it reaches your check or spending cap.")
+                }
+            } else {
+                OpenList(rowPadding: 14) {
+                    offPoint("Daily brief", "Summarises what needs you first, what stalled, and upcoming risks.")
+                    offPoint("You stay in charge", "Every chat message, task, and note waits for your tap before anything runs.")
+                    offPoint("Strict daily limits", "Pauses until tomorrow if it reaches your check or spending cap.")
+                }
             }
         }
     }
 
-    @ViewBuilder private var offButtons: some View {
-        Button("Switch on the Chief") {
-            changing = true
-            Task {
-                _ = await model.attempt(refreshAfter: false) {
-                    let reply = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": true])
-                    if reply.ok != true { throw BoardError(text: "The Board did not confirm the change") }
-                }
-                changing = false
+    private func switchOn() {
+        changing = true
+        Task {
+            _ = await model.attempt(refreshAfter: false) {
+                let reply = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": true])
+                if reply.ok != true { throw BoardError(text: "The Board did not confirm the change") }
             }
+            changing = false
         }
-        .mainButton().disabled(changing)
+    }
+
+    @ViewBuilder private var offButtons: some View {
+        Button("Switch on the Chief", action: switchOn).mainButton().disabled(changing)
         NavigationLink("Chief settings", value: Spot.chiefSettings).secondaryButton().controlSize(.large)
     }
 
@@ -175,6 +204,7 @@ struct ChiefView: View {
             Text(title).font(Look.heading).foregroundStyle(Look.ink)
             Text(text).font(Look.secondary).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private func brief(_ chief: ChiefSnapshot) -> some View {
@@ -442,13 +472,13 @@ struct ChiefSuggestionRow: View {
                 if !problem.isEmpty { Text(problem).font(Look.small).foregroundStyle(Look.warn) }
                 ChiefButtons {
                     #if os(iOS)
-                    Button { decide("approve", shown: suggestion) } label: { Text(action).frame(minWidth: 74, minHeight: 34) }
+                    Button { decide("approve", shown: suggestion) } label: { Text(action).frame(minWidth: 74, minHeight: 35) }
                         .mainButton().disabled(suggestion.message && session == nil).accessibilityLabel("\(action): \(suggestion.title)")
                     Button {
                         draft = suggestion.message ? suggestion.text : suggestion.title
                         editor = Editor(shown: suggestion, declining: false)
-                    } label: { Text("Edit").frame(minWidth: 52, minHeight: 30) }
-                    .secondaryButton().controlSize(.large).accessibilityLabel("Edit \(suggestion.title)")
+                    } label: { Text("Edit").frame(minWidth: 52, minHeight: 31) }
+                    .secondaryButton().accessibilityLabel("Edit \(suggestion.title)")
                     #else
                     Button(action) { decide("approve", shown: suggestion) }.mainButton()
                         .disabled(suggestion.message && session == nil).accessibilityLabel("\(action): \(suggestion.title)")

@@ -56,7 +56,11 @@ struct ConnectView: View {
                             working = false
                         }
                     } label: {
+                        #if os(iOS)
+                        Group { if working { ProgressView().controlSize(.small) } else { Text("Connect") } }.frame(maxWidth: .infinity, minHeight: 35)
+                        #else
                         Group { if working { ProgressView().controlSize(.small) } else { Text("Connect") } }.frame(maxWidth: .infinity)
+                        #endif
                     }
                     .mainButton()
                     .disabled((address.isEmpty && !cloud) || code.isEmpty || working)
@@ -155,9 +159,13 @@ struct SettingsView: View {
                 LabeledRow("New chats use") {
                     Picker("New chats use", selection: $settings.chatAgent) {
                         ForEach(model.board.agents) { choice in
+                            #if os(iOS)
+                            ForEach(choice.models) { Text("\(shortAgentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
+                            #else
                             ForEach(choice.models) { Text("\(agentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
+                            #endif
                         }
-                    }.labelsHidden()
+                    }.labelsHidden().tint(Look.ink).fixedSize()
                 }
             }
         }
@@ -170,11 +178,15 @@ struct SettingsView: View {
                 LabeledRow("Written by") {
                     Picker("Written by", selection: $settings.summaryAgent) {
                         ForEach(["claude", "codex", "antigravity"], id: \.self) { Text(agentName($0)).tag($0) }
-                    }.labelsHidden()
+                    }.labelsHidden().tint(Look.ink).fixedSize()
                 }
                 SwitchRow(title: "Keep summaries up to date", note: "Updates active projects every 30 min", isOn: $settings.autoSummaries)
                 if let today = boardSettings.summaryDollarsToday, let month = boardSettings.summaryDollarsThisMonth {
+                    #if os(iOS)
+                    LabeledRow("Summary cost", value: "\(chiefCost(today)) today, \(chiefCost(month)) month")
+                    #else
                     LabeledRow("Claude summary cost", value: "\(chiefCost(today)) today, \(chiefCost(month)) this month")
+                    #endif
                 }
             }
             Text("\(boardSettings.summariesToday) of \(boardSettings.summaryLimit) summaries today\(boardSettings.tokensToday > 0 ? ", about \(Int(boardSettings.tokensToday / 1000)) thousand tokens" : ""). Project summaries are outside the Chief's limits.")
