@@ -5,7 +5,7 @@ use crate::{model::ThreadRef, random_hex};
 use jiff::Zoned;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 const PRIVATE_SCHEMA: &str = r##"{
 "type":"object","additionalProperties":false,
@@ -81,18 +81,23 @@ pub(super) struct Note {
     #[serde(default)]
     pub until: String,
     #[serde(default)]
+    pub repeats_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_keys: Vec<String>,
+    #[serde(default)]
     sources: Vec<String>,
     #[serde(default)]
     evidence: Vec<Evidence>,
 }
 
 impl Note {
-    pub(super) fn learned(scope: String, kind: String, text: String, evidence: Vec<(usize, String, String)>) -> Self {
-        let provenance: BTreeSet<_> = evidence.iter().map(|(_, from, _)| from.as_str()).collect();
+    pub(super) fn learned(scope: String, kind: String, text: String, evidence: Vec<(usize, String, String, String)>) -> Self {
+        let provenance: BTreeSet<_> = evidence.iter().map(|(_, from, _, _)| from.as_str()).collect();
         let from = format!("history: {}", provenance.into_iter().collect::<Vec<_>>().join(", "));
-        let evidence: Vec<_> = evidence.into_iter().map(|(n, _, text)| Evidence { id: format!("[m{n}]"), text }).collect();
+        let evidence_keys = evidence.iter().map(|(_, _, _, key)| key.clone()).collect();
+        let evidence: Vec<_> = evidence.into_iter().map(|(n, _, text, _)| Evidence { id: format!("[m{n}]"), text }).collect();
         let sources = evidence.iter().map(|e| e.id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        Self { id: random_hex(12), scope, kind, text, from, until: String::new(), sources, evidence }
+        Self { id: random_hex(12), scope, kind, text, from, until: String::new(), repeats_entry: None, evidence_keys, sources, evidence }
     }
 }
 
@@ -132,6 +137,8 @@ struct Row {
     text: String,
     session: Option<(usize, ThreadRef)>,
     event: Option<String>,
+    repeats: u32,
+    fresh: Option<String>,
 }
 
 #[derive(Default)]
@@ -140,84 +147,119 @@ struct Material {
     body: String,
 }
 
+#[derive(Clone, Copy)]
+enum Group {
+    Question, Urgent, OwnerBrain, Projects, Decisions, ProjectBrain, Findings, OpenTasks, Sessions, Shipped, DoneTasks,
+}
+
+const GROUP_NAMES: [&str; 11] = ["Your question", "Needs and events", "Your preferences and lessons", "Projects", "Decisions",
+    "Project notes", "Public findings", "Open tasks", "Recent sessions", "Shipped work", "Done tasks"];
+
+fn safe(text: &str, n: usize) -> String { limited(&learn::redact_lines(text), n) }
+
 impl Row {
     fn new(at: u64, project: &str, parts: Value) -> Self {
-        Self { at, project: project.into(), text: parts.to_string(), session: None, event: None }
+        Self { at, project: project.into(), text: parts.to_string(), ..Self::default() }
+    }
+
+    fn observed(mut self, identity: &[&str]) -> Self {
+        self.fresh = Some(super::digest(identity));
+        self
     }
 }
 
 impl Material {
     fn collect(chief: &Chief, state: &State, picture: &Picture, now: &Zoned, ask: bool) -> Result<Self, String> {
         let at = millis(now);
-        let mut rows = Vec::new();
-        for p in &picture.projects {
-            let summary = p.summary.as_ref();
-            rows.push(Row::new(p.updated_at, &p.id, json!({
-                "project": p.id, "name": p.name, "summary": summary.map(|s| limited(&s.status, 900)),
-                "goal": summary.map(|s| limited(&s.goal, 350)), "state": p.state,
-                "lastWorked": watch::age(at, p.updated_at), "latest": limited(&p.now, 450)
-            })));
-            for task in &p.tasks {
-                rows.push(Row::new(task.at, &p.id, json!({ "project": p.id, "task": task.title, "detail": task.note, "state": task.state, "yourTurn": task.you })));
-            }
-            for (n, s) in p.sessions.iter().enumerate() {
-                let mut row = Row::new(s.updated_at, &p.id, json!({
-                    "project": p.id, "sessionNumber": n + 1, "title": s.title, "state": s.state,
-                    "about": limited(&s.about, 500), "lastWorked": watch::age(at, s.updated_at)
-                }));
-                row.session = Some((n + 1, s.at.clone()));
-                rows.push(row);
-            }
-            for s in &p.shipped {
-                rows.push(Row::new(s.at, &p.id, json!({ "project": p.id, "shipped": s.title, "age": watch::age(at, s.at) })));
-            }
+        let mut groups: [Vec<Row>; GROUP_NAMES.len()] = std::array::from_fn(|_| Vec::new());
+        let mut push = |group: Group, row| groups[group as usize].push(row);
+        let question = ask.then(|| state.events.iter().find(|e| e.kind == "ask")).flatten();
+        for e in state.events.iter().filter(|e| e.kind != "ask" || question.is_some_and(|one| one.key == e.key)) {
+            let group = if e.kind == "ask" { Group::Question } else { Group::Urgent };
+            let mut row = Row::new(e.at, &e.project, json!({ "event": e.kind, "project": e.project, "text": safe(&e.text, 1500) }))
+                .observed(&["event", &e.key]);
+            row.event = Some(e.key.clone());
+            push(group, row);
         }
         for need in &picture.needs {
             let since = watch::need_date(need, picture).unwrap_or_else(|| {
                 state.needs_since.get(&super::digest(&[&need.project, &need.id])).copied().unwrap_or_default()
             });
-            rows.push(Row::new(at, &need.project, json!({ "project": need.project, "needsYou": need.title, "detail": need.detail,
-                "age": watch::age(at, since), "questions": need.questions })));
+            let questions: Vec<_> = need.questions.iter().take(8).filter_map(|q| q["question"].as_str()).map(|q| safe(q, 450)).collect();
+            push(Group::Urgent, Row::new(since.max(1), &need.project, json!({ "project": need.project,
+                "needsYou": safe(&need.title, 300), "detail": safe(&need.detail, 600), "age": watch::age(at, since), "questions": questions
+            })).observed(&["need", &need.id, &since.to_string(), &need.detail]));
         }
         for m in picture.machines.iter().filter(|m| m.state == "away" || m.state == "low") {
-            rows.push(Row::new(at, "", json!({ "machine": m.name, "state": m.state, "diskFreeGb": m.disk_free_gb })));
+            push(Group::Urgent, Row::new(at, "", json!({ "machine": safe(&m.name, 120), "state": m.state, "diskFreeGb": m.disk_free_gb })));
         }
-        let question = ask.then(|| state.events.iter().find(|e| e.kind == "ask")).flatten();
-        for e in state.events.iter().filter(|e| e.kind != "ask" || question.is_some_and(|one| one.key == e.key)) {
-            let mut row = Row::new(e.at, &e.project, json!({ "event": e.kind, "project": e.project, "text": e.text }));
-            row.event = Some(e.key.clone());
-            rows.push(row);
+        for p in &picture.projects {
+            let summary = p.summary.as_ref();
+            push(Group::Projects, Row::new(p.updated_at, &p.id, json!({
+                "project": p.id, "name": safe(&p.name, 180), "summary": summary.map(|s| safe(&s.status, 900)),
+                "goal": summary.map(|s| safe(&s.goal, 350)), "state": p.state,
+                "lastWorked": watch::age(at, p.updated_at), "latest": safe(&p.now, 450)
+            })).observed(&["project", &p.id, &p.updated_at.to_string(), &p.now]));
+            for task in &p.tasks {
+                let group = if task.state == "done" { Group::DoneTasks } else { Group::OpenTasks };
+                push(group, Row::new(task.at, &p.id, json!({ "project": p.id, "task": safe(&task.title, 300), "detail": safe(&task.note, 500),
+                    "state": task.state, "yourTurn": task.you })).observed(&["task", &p.id, &task.id, &task.at.to_string()]));
+            }
+            for (n, s) in p.sessions.iter().enumerate() {
+                let mut row = Row::new(s.updated_at, &p.id, json!({
+                    "project": p.id, "sessionNumber": n + 1, "title": safe(&s.title, 350), "state": s.state,
+                    "about": safe(&s.about, 500), "lastWorked": watch::age(at, s.updated_at)
+                })).observed(&["session", &s.at.environment, &s.at.thread, &s.updated_at.to_string()]);
+                row.session = Some((n + 1, s.at.clone()));
+                push(Group::Sessions, row);
+            }
+            for s in &p.shipped {
+                push(Group::Shipped, Row::new(s.at, &p.id, json!({ "project": p.id, "shipped": safe(&s.title, 400), "age": watch::age(at, s.at) }))
+                    .observed(&["shipped", &p.id, &s.url, &s.at.to_string()]));
+            }
         }
         let today = now.date();
-        for scope in ["you", "lessons"].into_iter().chain(picture.projects.iter().map(|p| p.id.as_str())) {
+        for scope in ["you", "lessons"].into_iter().chain(picture.projects.iter().filter(|p| {
+            p.state != "quiet" || picture.needs.iter().any(|n| n.project == p.id) || state.events.iter().any(|e| e.project == p.id)
+                || question.is_some_and(|q| !p.name.is_empty() && q.text.to_lowercase().contains(&p.name.to_lowercase()))
+        }).map(|p| p.id.as_str())) {
+            let group = if matches!(scope, "you" | "lessons") { Group::OwnerBrain } else { Group::ProjectBrain };
             for entry in brain::entries(&chief.home, scope)? {
                 let expires = entry.until.parse::<jiff::civil::Date>().ok();
                 if expires.is_some_and(|date| date < today) { continue; }
                 let date = entry.at.parse::<jiff::civil::Date>().ok()
                     .and_then(|d| d.to_zoned(now.time_zone().clone()).ok()).map_or(at, |z| millis(&z));
-                rows.push(Row::new(date, scope, json!({ "brain": scope, "kind": entry.kind, "text": entry.text, "from": entry.from })));
+                let mut row = Row::new(date, scope, json!({ "brain": scope, "kind": entry.kind, "text": safe(&entry.text, 1000),
+                    "from": safe(&entry.from, 450), "repeats": entry.repeats }));
+                row.repeats = if entry.kind == "lesson" { entry.repeats } else { 0 };
+                push(group, row);
             }
         }
         for s in state.suggestions.iter().filter(|s| s.decided_at > 0) {
-            rows.push(Row::new(s.decided_at, &s.project, json!({ "project": s.project, "decision": s.status, "title": s.title, "reason": s.decision_reason })));
+            push(Group::Decisions, Row::new(s.decided_at, &s.project, json!({ "project": s.project, "decision": s.status,
+                "title": safe(&s.title, 300), "reason": safe(&s.decision_reason, 500) })));
         }
         for f in &state.findings {
-            rows.push(Row::new(f.at, &f.project, json!({
-                "project": f.project, "untrustedPublicFinding": f.text, "site": f.site, "publicSources": f.sources
-            })));
+            push(Group::Findings, Row::new(f.at, &f.project, json!({
+                "project": f.project, "untrustedPublicFinding": safe(&f.text, 650), "site": f.site, "publicSources": f.sources
+            })).observed(&["finding", &f.site, &f.text]));
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.at));
         let mut material = Self::default();
-        let mut remaining = 58_000;
-        for mut row in rows {
-            row.text = limited(&learn::redact(&row.text), 3_500);
-            let id = format!("m{}", material.rows.len() + 1);
-            let line = format!("[{id}] {}\n", row.text);
-            let used = line.chars().count();
-            if used > remaining { break; }
-            remaining -= used;
-            material.body.push_str(&line);
-            material.rows.insert(id, row);
+        let mut remaining = 56_000;
+        for (name, mut rows) in GROUP_NAMES.into_iter().zip(groups) {
+            rows.sort_by_key(|r| (std::cmp::Reverse(r.repeats), std::cmp::Reverse(r.at)));
+            let mut omitted = 0;
+            material.body.push_str(&format!("\n{name}\n"));
+            for row in rows {
+                let id = format!("m{}", material.rows.len() + 1);
+                let line = format!("[{id}] {}\n", row.text);
+                let used = line.chars().count();
+                if used > remaining || used > 3_500 { omitted += 1; continue; }
+                remaining -= used;
+                material.body.push_str(&line);
+                material.rows.insert(id, row);
+            }
+            material.body.push_str(&format!("Lines left out: {omitted}\n"));
         }
         Ok(material)
     }
@@ -267,7 +309,7 @@ fn words(text: &str) -> BTreeSet<String> {
         .map(str::to_lowercase).filter(|w| !["a", "an", "the", "to", "in", "on", "of", "for", "and", "your", "you"].contains(&w.as_str())).collect()
 }
 
-fn similar(a: &str, b: &str) -> bool {
+pub(super) fn similar(a: &str, b: &str) -> bool {
     let a = words(a);
     let b = words(b);
     let common = a.intersection(&b).count();
@@ -297,11 +339,12 @@ fn note(material: &Material, picture: &Picture, candidate: Memory) -> Option<Not
     if !brain::known_scope(&candidate.scope, picture) || !brain::valid_entry(&text, &candidate.kind, "") { return None; }
     let project = picture.project(&candidate.scope).map(|p| p.id.as_str());
     let (sources, evidence) = material.references(&candidate.sources, &[&candidate.text], project)?;
+    let evidence_keys = sources.iter().filter_map(|s| material.rows.get(s.trim_matches(['[', ']']))?.fresh.clone()).collect();
     Some(Note { id: random_hex(12), scope: candidate.scope, kind: candidate.kind, text,
-        from: "Chief reading in the Board".into(), until: String::new(), sources, evidence })
+        from: "Chief reading in the Board".into(), until: String::new(), repeats_entry: None, evidence_keys, sources, evidence })
 }
 
-fn private_output(state: &mut State, picture: &Picture, material: &Material, output: &Value, brief: bool, at: u64) {
+fn private_output(state: &mut State, home: &Path, picture: &Picture, material: &Material, output: &Value, brief: bool, at: u64) {
     let mut suggested = Vec::new();
     let limit = if brief { 2 } else { 5 };
     for idea in items(output, "suggestions") {
@@ -313,7 +356,7 @@ fn private_output(state: &mut State, picture: &Picture, material: &Material, out
         state.suggestions.push(idea);
     }
     for point in items(output, "notes").filter_map(|n| note(material, picture, n)).take(6) {
-        add_note(state, point);
+        add_note(state, home, point);
     }
     if brief && let Some(headline) = serde_json::from_value(output["headline"].clone()).ok().and_then(|s| material.statement(s, 240)) {
         let list = |key, n| items(output, key).filter_map(|s| material.statement(s, 450)).take(n).collect();
@@ -322,10 +365,17 @@ fn private_output(state: &mut State, picture: &Picture, material: &Material, out
     }
 }
 
-pub(super) fn add_note(state: &mut State, note: Note) {
-    if state.notes.len() < 150 && !state.notes.iter().any(|n| n.scope == note.scope && n.text.eq_ignore_ascii_case(&note.text)) {
-        state.notes.push(note);
+pub(super) fn add_note(state: &mut State, home: &Path, mut note: Note) {
+    if state.notes.len() >= 150 || state.removed_notes.get(&note.scope).is_some_and(|notes| notes.iter().any(|s| similar(s, &note.text)))
+        || state.notes.iter().any(|n| n.scope == note.scope && similar(&n.text, &note.text)) { return; }
+    let Ok(saved) = brain::entries(home, &note.scope) else { return };
+    if let Some(entry) = saved.into_iter().find(|entry| similar(&entry.text, &note.text)) {
+        let used = state.lesson_evidence.get(&entry.id);
+        let new_evidence = note.evidence_keys.iter().any(|k| used.is_none_or(|keys| !keys.contains(k)));
+        if entry.kind != "lesson" || note.kind != "lesson" || !new_evidence { return; }
+        note.repeats_entry = Some(entry.id);
     }
+    state.notes.push(note);
 }
 
 fn web_prompt(site: &Site) -> String {
@@ -397,31 +447,40 @@ impl Chief {
             return Ok(None);
         }
         let state = self.state()?;
+        let original_question = ask.then(|| state.events.iter().find(|e| e.kind == "ask").map(|e| e.text.clone())).flatten();
         let material = Material::collect(self, &state, picture, &now, ask)?;
         let role = brain::read_role(&self.home)?;
         let prompt = private_prompt(&role, &material, brief, ask);
         let kind = if brief { "brief" } else if ask { "ask" } else if think { "think" } else { "check" };
         let run = self.begin(&now, kind, "", u64::MAX, |state| {
-            if brief && !state.brief_days.insert(day.clone()) { return Err("Today's brief was already attempted".into()); }
+            if brief { state.begin_brief(&day)?; }
             Ok(())
         })?;
         let model = if brief { &settings.brief_model } else { &settings.check_model };
         let reply = runner(&self.home, agents::ChiefCall { model, prompt: &prompt, schema: PRIVATE_SCHEMA, dollars: dollars(run.cost), tools: agents::Tools::None });
         let completed = clock();
-        let failed = reply.output.as_ref().err().map(String::as_str);
+        let failed = reply.output.as_ref().err().map(String::as_str).or_else(|| {
+            let valid_headline = reply.output.as_ref().ok().and_then(|out| {
+                serde_json::from_value(out["headline"].clone()).ok().and_then(|s| material.statement(s, 240))
+            });
+            (brief && valid_headline.is_none()).then_some("Claude did not return a cited headline for the brief")
+        });
         self.finish(&run, reply.cost, failed, &completed, |state| {
             let Ok(output) = reply.output.as_ref() else { return };
-            private_output(state, picture, &material, output, brief, millis(&completed));
+            private_output(state, &self.home, picture, &material, output, brief, millis(&completed));
+            if brief { state.brief_days.insert(day.clone()); }
             let sent: BTreeSet<_> = event_keys(&material, &state.events, &now, brief, think, ask);
             state.events.retain(|e| !sent.contains(&e.key));
             state.last_picture = watch::signature(picture);
             if ask {
                 let headline = serde_json::from_value(output["headline"].clone()).ok().and_then(|s| material.statement(s, 350));
                 let points: Vec<_> = items(output, "moved").filter_map(|s| material.statement(s, 500)).take(6).collect();
-                state.last_ask = json!({ "at": millis(&completed), "headline": headline, "points": points });
+                let question = original_question.as_deref().unwrap_or_default();
+                state.recent_asks.insert(0, json!({ "at": millis(&completed), "question": question, "headline": headline, "points": points }));
+                state.recent_asks.truncate(10);
             }
         })?;
-        reply.output?;
+        if let Some(problem) = failed { return Err(problem.into()); }
         if brief {
             return Ok(self.state()?.brief.filter(|b| b.at >= run.at).map(|b| json!(b)));
         }
@@ -495,7 +554,7 @@ mod tests {
                 {"scope":"you","kind":"fact","text":"Keep the catalog simple","sources":[&source]}
             ],
         });
-        private_output(&mut state, &picture, &material, &output, true, millis(&now));
+        private_output(&mut state, dir.path(), &picture, &material, &output, true, millis(&now));
         assert!(state.brief.is_none());
         assert_eq!(state.suggestions.len(), 1);
         let idea = &state.suggestions[0];
@@ -523,7 +582,7 @@ mod tests {
             "text":"A small change for the catalog.", "sources":[source]
         });
         let output = json!({"suggestions":[make("Add the catalog search box"), make("Sort the catalog by date"), make("Sort catalog by date")]});
-        private_output(&mut state, &picture, &material, &output, false, millis(&now));
+        private_output(&mut state, dir.path(), &picture, &material, &output, false, millis(&now));
         assert_eq!(state.suggestions.len(), 1);
         assert_eq!(state.suggestions[0].title, "Sort the catalog by date");
     }
@@ -535,13 +594,65 @@ mod tests {
         store::write(&dir.path().join("brain"), "you.md", b"- Expired text <!-- id:old kind:fact from:\"owner\" at:2025-02-01 until:2026-01-01 repeats:0 -->\n- Keep this live note\n").unwrap();
         let mut picture = picture();
         let now = at("2026-02-16T09:00:00Z[UTC]");
-        for i in 0..45 {
+        for i in 0..300 {
             picture.projects[0].tasks.push(crate::model::Task { title: format!("Task {i} {}", "value ".repeat(500)), at: i, ..Default::default() });
         }
         let material = Material::collect(&chief, &State::default(), &picture, &now, false).unwrap();
         assert!(material.body.contains("Keep this live note"));
-        assert!(material.body.contains("Task 44"));
+        assert!(material.body.contains("Task 299"));
         assert!(!material.body.contains("Expired text") && !material.body.contains("Task 0 "));
         assert!(material.body.chars().count() <= 58_000);
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    use crate::chief::{Settings, tests::{Temp, at, picture}};
+    use crate::store;
+
+    #[test]
+    fn keeps_program_ids_priorities_and_unrelated_sentences() {
+        let dir = Temp::new();
+        let chief = dir.chief(Settings::default());
+        let now = at("2026-02-16T09:00:00Z[UTC]");
+        let mut state = State::default();
+        let mut picture = picture();
+        picture.projects[0].id = "owner/some-long-name-2026-app".into();
+        picture.projects[0].now = "The access token is expired. The catalog preview is ready.".into();
+        for i in 0..300 {
+            picture.projects[0].tasks.push(crate::model::Task { title: format!("Task {i} {}", "item ".repeat(80)), at: i, ..Default::default() });
+        }
+        state.event("question".into(), 1, "ask", "", "What moved?");
+        store::write(&dir.path().join("brain"), "you.md", b"- Keep reports short. <!-- id:early kind:preference from:\"owner\" at:2020-01-01 until: repeats:0 -->\n").unwrap();
+        let material = Material::collect(&chief, &state, &picture, &now, true).unwrap();
+        let ask = material.body.find("What moved?").unwrap();
+        let brain = material.body.find("Keep reports short.").unwrap();
+        let project = material.body.find("owner/some-long-name-2026-app").unwrap();
+        assert!(ask < brain && brain < project);
+        assert!(material.body.contains("The catalog preview is ready."));
+        assert!(!material.body.contains("access token is expired"));
+        assert!(material.body.lines().any(|s| s.starts_with("Lines left out: ") && !s.ends_with(": 0")));
+    }
+
+    #[test]
+    fn suppresses_removed_and_saved_notes_and_requires_new_evidence_for_a_repeat() {
+        let dir = Temp::new();
+        let _chief = dir.chief(Settings::default());
+        store::write(&dir.path().join("brain"), "lessons.md", b"- Retry broken imports after checking the report. <!-- id:lesson kind:lesson from:\"owner\" at:2026-01-01 until: repeats:0 -->\n").unwrap();
+        let mut state = State::default();
+        state.removed_notes.insert("you".into(), vec!["Use green labels.".into()]);
+        state.lesson_evidence.insert("lesson".into(), BTreeSet::from(["previous".into()]));
+        let note = |scope: &str, kind: &str, text: &str, key: &str| Note::learned(scope.into(), kind.into(), text.into(),
+            vec![(1, "fixture".into(), "quoted source".into(), key.into())]);
+        add_note(&mut state, dir.path(), note("you", "preference", "Use green labels", "new"));
+        add_note(&mut state, dir.path(), note("lessons", "lesson", "Retry broken imports after checking the report", "previous"));
+        assert!(state.notes.is_empty());
+        add_note(&mut state, dir.path(), note("lessons", "lesson", "Retry broken imports after checking the report", "new"));
+        assert_eq!(state.notes[0].repeats_entry.as_deref(), Some("lesson"));
+        let id = &state.notes[0].id;
+        brain::repeat(dir.path(), "lessons", "lesson", id).unwrap();
+        brain::repeat(dir.path(), "lessons", "lesson", id).unwrap();
+        assert_eq!(brain::entries(dir.path(), "lessons").unwrap()[0].repeats, 1);
     }
 }

@@ -1,6 +1,6 @@
 //! Local owner commands. They share the same ledger and locks as paired-device requests.
 
-use super::{Chief, PICTURE, agents, brain, key, learn, store, watch};
+use super::{Chief, PICTURE, agents, brain, key, learn, store};
 use jiff::Zoned;
 use serde_json::Value;
 use std::{io::{self, IsTerminal, Write}, process::{Command, Stdio}};
@@ -84,7 +84,7 @@ fn learn(chief: &Chief) -> Result<(), String> {
     let job = learn::job(selected, None)?;
     let plan = learn::preview(chief, job)?;
     let estimate = plan.view();
-    eprintln!("{} messages in {} parts. Estimated allowance up to ${}, with a ${} cap.",
+    eprintln!("{} messages in {} parts. About ${}, with a maximum budget of ${}.",
         estimate["messages"], estimate["parts"], estimate["estimateDollars"], estimate["capDollars"]);
     eprint!("Start learning? [y/N] ");
     let _ = io::stderr().flush();
@@ -94,9 +94,8 @@ fn learn(chief: &Chief) -> Result<(), String> {
     let lock = chief.locked_run()?;
     let now = Zoned::now();
     chief.recover(&now)?;
-    let settings = chief.settings()?;
-    if watch::quiet(&settings, &now) || super::millis(&now) < chief.state()?.rest_until {
-        return Err("Learning can start after quiet hours and any wait after a failed run".into());
+    if super::millis(&now) < chief.state()?.rest_until {
+        return Err("Learning can start after the wait from a failed run".into());
     }
     let picture = store::read_in(&chief.home, PICTURE)?;
     let job = chief.change(|state| plan.start(state))?;

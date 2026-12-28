@@ -1,6 +1,6 @@
 //! Paired-device actions. Model responses never enter this path.
 
-use super::{Chief, Picture, Settings, State, brain, digest, key, learn, limited, millis};
+use super::{Chief, Delivery, Picture, Settings, State, brain, digest, key, learn, limited, millis, reading};
 use crate::{hub::Hub, model::ThreadRef, store};
 use jiff::Zoned;
 use serde::Deserialize;
@@ -132,8 +132,8 @@ impl Chief {
     }
 
     fn decide(&self, command: &Action, picture: &Picture, now: &Zoned,
-              send: impl FnOnce(&ThreadRef, &str, &str) -> Result<(), String>,
-              add: impl FnOnce(&str, &str, &str) -> Result<(), String>) -> Result<Value, String> {
+              send: impl FnOnce(&ThreadRef, &str, &str) -> Result<(), Delivery>,
+              add: impl FnOnce(&str, &str, &str) -> Result<(), Delivery>) -> Result<Value, String> {
         let mut approved = None;
         let previous = self.change(|state| {
             if let Some(old) = Self::repeat(state, &command.request)? { return Ok(old); }
@@ -152,7 +152,9 @@ impl Chief {
                     let project = picture.project(&s.project).ok_or("This project is no longer on the Board")?;
                     let message = s.kind == "message";
                     if message && s.session.as_ref().is_none_or(|at| !project.sessions.iter().any(|session| session.at == *at)) {
-                        return Err("The suggested session is no longer in this project".into());
+                        s.decision_reason = "The suggested session is no longer in this project".into();
+                        let reason = s.decision_reason.clone();
+                        return Ok(Self::receipt(state, &command.request, json!({ "status": "waiting", "reason": reason })));
                     }
                     let text = command.text.as_deref().unwrap_or(if message { &s.text } else { &s.title });
                     if text.trim().is_empty() || text.chars().count() > if message { 2_000 } else { 300 } || learn::has_secret(text) {
@@ -171,7 +173,7 @@ impl Chief {
             let text = format!("{} {} — {}{}", if command.action == "approve" { "Approved" } else { "Declined" },
                 s.project, s.title.replace(['\r', '\n'], " ").replace("<!--", "").replace("-->", ""), if reasoning.is_empty() { String::new() } else { format!(" — {reasoning}") });
             let status = s.status.clone();
-            state.diary.push(brain::Diary { id: s.id.clone(), day: now.date().to_string(), text });
+            state.diary.push(brain::Diary { id: digest(&[&s.id, &command.request])[..24].to_owned(), day: now.date().to_string(), text });
             Ok(Self::receipt(state, &command.request, json!({ "status": status })))
         })?;
         let result = if let Some(s) = approved {
@@ -180,13 +182,21 @@ impl Chief {
             } else {
                 add(&s.project, &s.title, &format!("chief-{}", s.id))
             };
-            if delivered.is_ok() {
-                self.change(|state| {
+            match delivered {
+                Ok(()) => self.change(|state| {
                     let suggestion = state.suggestions.iter_mut().find(|one| one.id == s.id).ok_or("The suggestion is no longer available")?;
                     suggestion.status = "approved".into();
                     Ok(Self::receipt(state, &command.request, json!({ "status": "approved" })))
-                })?
-            } else { previous }
+                })?,
+                Err(Delivery::NotSent(reason)) => self.change(|state| {
+                    let suggestion = state.suggestions.iter_mut().find(|one| one.id == s.id).ok_or("The suggestion is no longer available")?;
+                    suggestion.status = "waiting".into();
+                    suggestion.decided_at = 0;
+                    suggestion.decision_reason.clone_from(&reason);
+                    Ok(Self::receipt(state, &command.request, json!({ "status": "waiting", "reason": reason })))
+                })?,
+                Err(Delivery::Uncertain) => previous,
+            }
         } else { previous };
         let _ = self.write_diary();
         Ok(result)
@@ -205,16 +215,21 @@ impl Chief {
     }
 
     fn edit_brain(&self, command: &Action, picture: &Picture) -> Result<Value, String> {
-        self.external(&command.request, |_| {
+        self.external(&command.request, |state| {
             if !owner_scope(&command.scope, picture) { return Err("No such brain section".into()); }
             let text = command.text.as_deref().unwrap_or_default().trim();
             if command.action != "remove" && !brain::valid_entry(text, &command.kind, command.until.as_deref().unwrap_or_default()) {
                 return Err("Give the note a kind, one line of text, and an optional expiry date".into());
             }
             let id = if command.action == "add" { format!("owner-{}", &digest(&[&command.request])[..24]) } else { command.id.clone() };
+            let removed = if command.action == "remove" {
+                brain::entries(&self.home, &command.scope)?.into_iter().find(|e| e.id == id)
+            } else { None };
             brain::edit(&self.home, &command.action, brain::Entry { id, scope: command.scope.clone(), text: text.into(),
                 kind: command.kind.clone(), from: "your edit in the Board".into(), at: Zoned::now().date().to_string(),
-                until: command.until.clone().unwrap_or_default(), ..brain::Entry::default() })
+                until: command.until.clone().unwrap_or_default(), ..brain::Entry::default() })?;
+            if let Some(entry) = removed { state.removed_notes.entry(entry.scope).or_default().push(entry.text); }
+            Ok(())
         })
     }
 
@@ -231,16 +246,31 @@ impl Chief {
             }
             match command.action.as_str() {
                 "edit" => {
+                    if kind != "lesson" || scope != &note.scope || !reading::similar(text, &note.text) { note.repeats_entry = None; }
                     note.text = text.into();
                     note.kind = kind.clone();
                     note.scope = scope.clone();
                     note.until = until.into();
                     return Ok(());
                 }
-                "keep" => brain::edit(&self.home, "add", brain::Entry { id: note.id.clone(), scope: scope.clone(),
-                    kind: kind.clone(), text: text.into(), from: note.from.clone(), at: Zoned::now().date().to_string(),
-                    until: until.into(), ..brain::Entry::default() })?,
-                "remove" => (),
+                "keep" => {
+                    let kept = if let Some(saved) = note.repeats_entry.as_ref().filter(|_| kind == "lesson" && scope == &note.scope) {
+                        let saved_entry = brain::entries(&self.home, scope)?.into_iter().find(|e| e.id == *saved)
+                            .ok_or("The saved lesson was removed. Edit or remove this candidate.")?;
+                        if !reading::similar(&saved_entry.text, text) {
+                            return Err("The saved lesson has changed. Edit or remove this candidate.".into());
+                        }
+                        brain::repeat(&self.home, scope, saved, &note.id)?;
+                        saved.clone()
+                    } else {
+                        brain::edit(&self.home, "add", brain::Entry { id: note.id.clone(), scope: scope.clone(),
+                            kind: kind.clone(), text: text.into(), from: note.from.clone(), at: Zoned::now().date().to_string(),
+                            until: until.into(), ..brain::Entry::default() })?;
+                        note.id.clone()
+                    };
+                    if kind == "lesson" { state.lesson_evidence.entry(kept).or_default().extend(note.evidence_keys.iter().cloned()); }
+                }
+                "remove" => { state.removed_notes.entry(note.scope.clone()).or_default().push(note.text.clone()); }
                 _ => return Err("Choose keep, edit or remove".into()),
             }
             state.notes.remove(index);

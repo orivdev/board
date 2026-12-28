@@ -216,3 +216,38 @@ fn scheduled_events_wait_ten_minutes_and_normal_runs_stay_twenty_minutes_apart()
     assert!(watch::due(&settings, &state, &after(18), false).is_none());
     assert!(matches!(watch::due(&settings, &state, &after(19), false), Some(watch::Wake::Check)));
 }
+
+#[test]
+fn a_failed_brief_can_retry_once_and_a_success_ends_the_day() {
+    let dir = Temp::new();
+    let chief = dir.chief(Settings { daily_runs: 3, daily_dollars: 1.0, ..settings() });
+    let picture = picture();
+    let first = at("2026-02-16T09:00:00Z[UTC]");
+    let after_rest = at("2026-02-16T09:30:00Z[UTC]");
+    let calls = Cell::new(0);
+    let runner = |_: &Path, _: agents::ChiefCall<'_>| {
+        calls.set(calls.get() + 1);
+        let output = if calls.get() == 1 { Err("Interrupted".into()) }
+            else { Ok(json!({ "headline": {"text": "Ready for review.", "sources": ["m1"]} })) };
+        agents::ChiefReply { cost: Some(0.01), output }
+    };
+    assert!(chief.wake(&picture, &|| first.clone(), false, &runner).is_err());
+    assert!(chief.wake(&picture, &|| first.clone(), false, &runner).unwrap().is_none());
+    assert!(chief.wake(&picture, &|| after_rest.clone(), false, &runner).unwrap().is_some());
+    assert!(chief.wake(&picture, &|| after_rest.clone(), true, &runner).unwrap().is_none());
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn old_receipts_and_inactive_events_are_pruned() {
+    let mut state = State::default();
+    state.event("old".into(), DAY, "failed", "", "Old");
+    state.event("active".into(), DAY, "failed", "", "Active");
+    state.active_seen.insert("active".into());
+    state.receipts.insert("old".into(), json!({"ok":true}));
+    state.receipt_at.insert("old".into(), DAY);
+    state.prune(100 * DAY);
+    assert!(state.seen.contains("active"));
+    assert!(!state.seen.contains("old"));
+    assert!(state.receipts.is_empty());
+}

@@ -130,7 +130,7 @@ fn bullets(source: &str, scope: &str) -> Vec<Bullet> {
             let (until, repeats) = remainder.split_once(" repeats:").unwrap_or((remainder, ""));
             entry.at = at.trim().into();
             entry.until = until.trim().into();
-            entry.repeats = repeats.trim().parse().unwrap_or_default();
+            entry.repeats = repeats.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or_default();
         }
         if entry.id.is_empty() {
             let count = duplicate.entry(body).or_insert(0u32);
@@ -196,6 +196,24 @@ pub(super) fn edit(home: &Path, action: &str, entry: Entry) -> Result<(), String
         ("remove", Some(b)) => after.replace_range(b.range.clone(), ""),
         _ => return Err("No such brain entry".into()),
     }
+    write(&dir, &file, &before, &after)
+}
+
+pub(super) fn repeat(home: &Path, scope: &str, id: &str, note_id: &str) -> Result<(), String> {
+    let (dir, file) = place(home, scope);
+    let before = read(&dir, &file)?;
+    let mut entries = bullets(&before, scope).into_iter().filter(|b| b.entry.id == id);
+    let bullet = entries.next().filter(|b| b.entry.kind == "lesson").ok_or("The saved lesson is no longer there")?;
+    if entries.next().is_some() { return Err("This brain file has repeated entry ids".into()); }
+    let original = &before[bullet.range.clone()];
+    let (prefix, comment) = original.rsplit_once("<!-- id:").ok_or("The saved lesson has no provenance")?;
+    let (meta, suffix) = comment.rsplit_once("-->").ok_or("The saved lesson has no closing comment")?;
+    let (base, repeats) = meta.rsplit_once(" repeats:").unwrap_or((meta.trim_end(), ""));
+    if repeats.split_whitespace().any(|part| part.strip_prefix("repeat-id:") == Some(note_id)) { return Ok(()); }
+    let count = bullet.entry.repeats.saturating_add(1);
+    let replacement = format!("{prefix}<!-- id:{base} repeats:{count} repeat-id:{note_id} -->{suffix}");
+    let mut after = before.clone();
+    after.replace_range(bullet.range, &replacement);
     write(&dir, &file, &before, &after)
 }
 

@@ -62,7 +62,7 @@ pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture,
     let at = millis(now);
     let day = now.date().to_string();
     state.events.retain(|e| !matches!(e.kind.as_str(), "brief" | "think") || e.key.starts_with(&format!("{}:{day}", e.kind)));
-    if !state.brief_days.contains(&day) && now.time() >= time(&settings.brief_at) {
+    if state.can_brief(&day) && now.time() >= time(&settings.brief_at) {
         state.event(format!("brief:{day}"), at, "brief", "", "Today's brief is due");
     }
     if picture.at == 0 { return; }
@@ -77,13 +77,16 @@ pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture,
         state.event(format!("think:{day}:{slot}"), at, "think", "", "Scheduled review is due");
     }
     let mut present = BTreeSet::new();
+    let mut active_seen = BTreeSet::new();
     for need in picture.needs.iter().filter(|n| matches!(n.kind.as_str(), "task" | "reply" | "question" | "connection")) {
         let id = digest(&[&need.project, &need.id]);
         present.insert(id.clone());
         let dated = need_date(need, picture).filter(|&t| (state.enabled_at..=at).contains(&t)).unwrap_or(at);
         let since = *state.needs_since.entry(id.clone()).or_insert(dated);
         if at.saturating_sub(since) >= 240 * MINUTE {
-            state.event(format!("need:{id}:{since}"), at, "need", &need.project, &format!("Still needs you: {}. {}", need.title, need.detail));
+            let key = format!("need:{id}:{since}");
+            active_seen.insert(key.clone());
+            state.event(key, at, "need", &need.project, &format!("Still needs you: {}. {}", need.title, need.detail));
         }
     }
     state.needs_since.retain(|id, _| present.contains(id));
@@ -93,12 +96,16 @@ pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture,
         let observed_since = state.enabled_at;
         for session in p.sessions.iter().filter(|s| s.state == "failed" && s.updated_at > observed_since) {
             let id = digest(&[&session.at.environment, &session.at.thread, &session.updated_at.to_string()]);
-            state.event(format!("failed:{id}"), at, "failed", &p.id, &format!("Session failed: {}", session.title));
+            let key = format!("failed:{id}");
+            active_seen.insert(key.clone());
+            state.event(key, at, "failed", &p.id, &format!("Session failed: {}", session.title));
         }
         for release in p.shipped.iter().filter(|s| s.kind == "release" && s.at > observed_since) {
             let version = if release.url.is_empty() { &release.title } else { &release.url };
             let id = digest(&[&p.id, version, &release.at.to_string()]);
-            state.event(format!("release:{id}"), at, "release", &p.id, &format!("Release shipped: {}", release.title));
+            let key = format!("release:{id}");
+            active_seen.insert(key.clone());
+            state.event(key, at, "release", &p.id, &format!("Release shipped: {}", release.title));
         }
         let active = p.sessions.iter().any(|s| s.state == "running");
         let outstanding = p.tasks.iter().any(|t| matches!(t.state.as_str(), "doing" | "next"));
@@ -109,11 +116,14 @@ pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture,
             if active { *observed = at; }
             let since = *observed;
             if !active && stalled(settings, since, now) {
-                state.event(format!("stall:{}:{since}", digest(&[&p.id])), at, "stalled", &p.id, "No session has worked for three hours outside quiet time");
+                let key = format!("stall:{}:{since}", digest(&[&p.id]));
+                active_seen.insert(key.clone());
+                state.event(key, at, "stalled", &p.id, "No session has worked for three hours outside quiet time");
             }
         }
     }
     state.stalls.retain(|id, _| eligible.contains(id));
+    state.active_seen = active_seen;
     for machine in &picture.machines {
         let previous = state.machines.insert(machine.environment.clone(), machine.state.clone());
         if previous.is_some_and(|p| p != machine.state) && matches!(machine.state.as_str(), "low" | "away") {
@@ -136,7 +146,7 @@ pub(super) fn due(settings: &Settings, state: &State, now: &Zoned, manual_brief:
     if !manual_brief && state.events.iter().any(|e| e.kind == "ask") { return Some(Wake::Ask); }
     if quiet(settings, now) { return None; }
     let day = now.date().to_string();
-    if !state.brief_days.contains(&day) && (manual_brief || now.time() >= time(&settings.brief_at)) {
+    if state.can_brief(&day) && (manual_brief || now.time() >= time(&settings.brief_at)) {
         return Some(Wake::Brief);
     }
     if manual_brief || state.last_run.saturating_add(BETWEEN) > at { return None; }
@@ -158,7 +168,7 @@ pub(super) fn next_wake(settings: &Settings, state: &State, now: &Zoned) -> Opti
     let mut earliest = at.max(state.rest_until);
     if slots == 0 || funds == 0 { earliest = earliest.max(local(tomorrow, Time::MIN, zone)?); }
     if state.events.iter().any(|e| e.kind == "ask") { return Some(earliest); }
-    let brief_date = if state.brief_days.contains(&day.to_string()) { tomorrow } else { day };
+    let brief_date = if !state.can_brief(&day.to_string()) { tomorrow } else { day };
     let brief = local(brief_date, time(&settings.brief_at), zone)?;
     let change = state.events.iter().filter(|e| !matches!(e.kind.as_str(), "brief" | "ask"))
         .map(|e| e.at.saturating_add(COLLECT).max(state.last_run.saturating_add(BETWEEN))).min();

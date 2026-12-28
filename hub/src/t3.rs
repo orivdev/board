@@ -64,6 +64,11 @@ impl T3 {
         }
         let params = json!({ "name": tool, "arguments": arguments });
         let reply = match self.post("tools/call", &params, Some(2), retry) {
+            Err(Error::Other(text)) if !retry && text == "HTTP 404 from T3 Code" => {
+                // The next owner-approved attempt must initialize a fresh session.
+                *self.session.lock().unwrap() = None;
+                return Err(Error::Other(text));
+            }
             // The server restarted and forgot our session: open a new one, once. The request never
             // reached a tool, so sending it again is safe.
             Err(Error::Other(text)) if retry && text.starts_with("HTTP 404") => {

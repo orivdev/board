@@ -163,8 +163,11 @@ struct Event {
 struct State {
     enabled_at: u64,
     brief_days: BTreeSet<String>,
+    brief_attempts: BTreeMap<String, u8>,
     machines: BTreeMap<String, String>,
     seen: BTreeSet<String>,
+    seen_at: BTreeMap<String, u64>,
+    active_seen: BTreeSet<String>,
     needs_since: BTreeMap<String, u64>,
     stalls: BTreeMap<String, u64>,
     used_sites: usize,
@@ -178,24 +181,43 @@ struct State {
     brief: Option<reading::Brief>,
     suggestions: Vec<reading::Suggestion>,
     notes: Vec<reading::Note>,
+    removed_notes: BTreeMap<String, Vec<String>>,
+    lesson_evidence: BTreeMap<String, BTreeSet<String>>,
     findings: Vec<reading::Finding>,
     declined: BTreeMap<String, Vec<String>>,
     receipts: BTreeMap<String, Value>,
+    receipt_at: BTreeMap<String, u64>,
     diary: Vec<brain::Diary>,
     last_problem: String,
     last_ask: Value,
+    recent_asks: Vec<Value>,
+    learn_usage: BTreeMap<String, [u64; 2]>,
     learning: Option<learn::Report>,
     learning_job: Option<learn::Job>,
     learning_plans: Vec<learn::Plan>,
 }
 
 impl State {
+    fn can_brief(&self, day: &str) -> bool {
+        !self.brief_days.contains(day) && self.brief_attempts.get(day).copied().unwrap_or_default() < 2
+    }
+
+    fn begin_brief(&mut self, day: &str) -> Result<(), String> {
+        if !self.can_brief(day) { return Err("Today's brief has been written or tried twice".into()); }
+        *self.brief_attempts.entry(day.to_owned()).or_default() += 1;
+        Ok(())
+    }
+
     fn pruning_due(&self, now: u64) -> bool {
         self.runs.iter().any(|r| r.finished && now.saturating_sub(r.at) >= 30 * DAY)
             || self.suggestions.iter().any(|s| s.decided_at != 0 && now.saturating_sub(s.decided_at) >= 60 * DAY)
             || self.events.iter().any(|e| e.kind != "ask" && now.saturating_sub(e.at) >= 30 * DAY)
             || self.findings.iter().any(|f| now.saturating_sub(f.at) >= 30 * DAY)
             || self.learning_plans.iter().any(|p| !p.valid_at(now))
+            || self.receipt_at.len() != self.receipts.len()
+            || self.seen_at.len() != self.seen.len()
+            || self.receipt_at.values().any(|&at| now.saturating_sub(at) >= 90 * DAY)
+            || self.seen_at.iter().any(|(k, &at)| now.saturating_sub(at) >= 90 * DAY && !self.active_seen.contains(k))
     }
 
     fn prune(&mut self, now: u64) {
@@ -211,6 +233,14 @@ impl State {
         self.events.retain(|e| e.kind == "ask" || now.saturating_sub(e.at) < 30 * DAY);
         self.findings.retain(|f| now.saturating_sub(f.at) < 30 * DAY);
         self.learning_plans.retain(|p| p.valid_at(now));
+        self.receipts.retain(|key, _| now.saturating_sub(*self.receipt_at.entry(key.clone()).or_insert(now)) < 90 * DAY);
+        self.receipt_at.retain(|key, _| self.receipts.contains_key(key));
+        let pending: BTreeSet<_> = self.events.iter().map(|e| &e.key).collect();
+        self.seen.retain(|key| {
+            let at = *self.seen_at.entry(key.clone()).or_insert(now);
+            now.saturating_sub(at) < 90 * DAY || self.active_seen.contains(key) || pending.contains(key)
+        });
+        self.seen_at.retain(|key, _| self.seen.contains(key));
     }
 
     fn usage(&self, day: &str) -> (usize, u64) {
@@ -225,8 +255,9 @@ impl State {
 
     fn event(&mut self, key: String, at: u64, kind: &str, project: &str, message: &str) {
         if !self.seen.insert(key.clone()) { return; }
+        self.seen_at.insert(key.clone(), at);
         self.events.push(Event { key, at, kind: kind.into(), project: project.into(),
-            text: limited(&learn::redact(message), 1_500), web_done: false });
+            text: limited(&learn::redact_lines(message), 1_500), web_done: false });
     }
 
     fn recover_runs(&mut self, now: u64) {
@@ -241,6 +272,11 @@ impl State {
             self.last_problem = "The previous run was interrupted. Its full budget was counted.".into();
         }
     }
+}
+
+pub enum Delivery {
+    NotSent(String),
+    Uncertain,
 }
 
 pub struct Chief { home: PathBuf }
@@ -292,7 +328,7 @@ impl Chief {
         let current_month = month(&day);
         let month_cost = state.runs.iter().filter(|r| month(&r.day) == current_month)
             .fold(state.monthly.get(current_month).copied().unwrap_or_default(), |cost, r| cost.saturating_add(r.cost));
-        let busy = self.try_run_lock()?.is_none();
+        let busy = state.runs.iter().any(|r| !r.finished) || state.learning.as_ref().is_some_and(|r| r.status == "running" && state.learning_job.is_some());
         let paying = key::read(&self.home);
         let status = if busy { "working" } else if !settings.on { "off" }
             else if millis(now) < state.rest_until { "resting" }
@@ -310,7 +346,7 @@ impl Chief {
             "dollarsThisMonth": dollars(month_cost), "whoPays": if matches!(paying, Ok(Some(_))) { "key" } else { "plan" },
             "lastProblem": paying.err().as_deref().unwrap_or(&state.last_problem), "nextWake": watch::next_wake(&settings, &state, now),
             "learning": state.learning, "learningQueued": state.learning_job.as_ref().map(|job| &job.id),
-            "lastAsk": state.last_ask,
+            "lastAsk": state.recent_asks.first().unwrap_or(&state.last_ask), "recentAsks": state.recent_asks,
         }))
     }
 
@@ -325,8 +361,8 @@ impl Chief {
             return self.write_diary();
         }
         self.change(|state| {
-            state.prune(millis(&now));
             watch::observe(state, &settings, picture, &now);
+            state.prune(millis(&now));
             Ok(())
         })?;
         self.write_diary()
@@ -347,7 +383,7 @@ impl Chief {
         let now = Zoned::now();
         self.recover(&now)?;
         let state = self.state()?;
-        if let Some(job) = state.learning_job && !watch::quiet(&settings, &now) && millis(&now) >= state.rest_until {
+        if let Some(job) = state.learning_job && millis(&now) >= state.rest_until {
             return learn::run(self, &picture, job, &runner);
         }
         self.wake(&picture, &Zoned::now, false, &runner).map(|_| ())
@@ -414,7 +450,9 @@ impl Chief {
     }
 
     fn receipt(state: &mut State, request: &str, reply: Value) -> Value {
-        state.receipts.insert(digest(&[request]), reply.clone());
+        let key = digest(&[request]);
+        state.receipt_at.insert(key.clone(), crate::now_ms());
+        state.receipts.insert(key, reply.clone());
         reply
     }
 }

@@ -59,7 +59,7 @@ fn lost_send_reply_can_never_retry_even_with_a_fresh_request_id() {
     let pic = picture();
     let now = at("2026-02-16T09:00:00Z[UTC]");
     let mut approve = Action { request: "lost".into(), id: "message".into(), action: "approve".into(), ..Default::default() };
-    let reply = chief.decide(&approve, &pic, &now, |_, _, _| Err("transport reply lost".into()), |_, _, _| unreachable!()).unwrap();
+    let reply = chief.decide(&approve, &pic, &now, |_, _, _| Err(Delivery::Uncertain), |_, _, _| unreachable!()).unwrap();
     assert_eq!(reply["status"], "mayHaveBeenSent");
     approve.request = "retry".into();
     let chief = Chief::new(dir.path().into());
@@ -76,7 +76,7 @@ fn approvals_recheck_session_and_only_notes_kept_by_the_owner_enter_the_brain() 
     pic.projects[0].sessions.clear();
     let date = at("2026-02-16T09:00:00Z[UTC]");
     let approve = Action { request: "stale".into(), id: "message".into(), action: "approve".into(), ..Default::default() };
-    assert!(chief.decide(&approve, &pic, &date, |_, _, _| panic!("sent to stale session"), |_, _, _| unreachable!()).is_err());
+    assert_eq!(chief.decide(&approve, &pic, &date, |_, _, _| panic!("sent to stale session"), |_, _, _| unreachable!()).unwrap()["status"], "waiting");
     let note = serde_json::from_value(json!({"id": "one-note", "scope":"you", "kind":"preference",
         "text":"Keep reports short.", "from":"A local transcript"})).unwrap();
     chief.change(|s| { s.notes.push(note); Ok(()) }).unwrap();
@@ -107,4 +107,19 @@ fn different_request_ids_cannot_repeat_a_decided_idea() {
     }).unwrap()["status"], "approved");
     action.request = "another".into();
     assert_eq!(chief.decide(&action, &pic, &date, |_, _, _| unreachable!(), |_, _, _| panic!("task added twice")).unwrap()["status"], "approved");
+}
+
+#[test]
+fn a_certain_send_failure_leaves_the_suggestion_waiting_for_a_fresh_approval() {
+    let dir = Temp::new();
+    let chief = dir.chief(Settings::default());
+    stage(&chief, "message", "message");
+    let now = at("2026-02-16T09:00:00Z[UTC]");
+    let mut action = Action { request: "first".into(), id: "message".into(), action: "approve".into(), ..Default::default() };
+    let pic = picture();
+    let reply = chief.decide(&action, &pic, &now, |_, _, _| Err(Delivery::NotSent("Session gone".into())), |_, _, _| unreachable!()).unwrap();
+    assert_eq!(reply, json!({"status":"waiting","reason":"Session gone"}));
+    assert_eq!(chief.decide(&action, &pic, &now, |_, _, _| panic!("same request replayed"), |_, _, _| unreachable!()).unwrap(), reply);
+    action.request = "new-approval".into();
+    assert_eq!(chief.decide(&action, &pic, &now, |_, _, _| Ok(()), |_, _, _| unreachable!()).unwrap()["status"], "approved");
 }

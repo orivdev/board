@@ -644,19 +644,23 @@ impl Hub {
     }
 
     pub fn send(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), String> {
-        self.send_exact(at, message.trim(), request, true)
+        self.send_exact(at, message.trim(), request, true).map_err(Into::into)
     }
 
-    pub fn send_chief(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), String> {
+    pub fn send_chief(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), chief::Delivery> {
         let available = self.live.lock().unwrap().threads.get(&at.environment).is_some_and(|threads| threads.iter().any(|thread|
             thread["threadId"] == at.thread.as_str() && thread["parentThreadId"].is_null()
                 && thread["archivedAt"].is_null() && thread["archived"] != true && thread["deletedAt"].is_null()));
-        if !available { return Err("The suggested session is no longer available".into()); }
-        self.send_exact(at, message, request, false)
+        if !available { return Err(chief::Delivery::NotSent("The suggested session is no longer available".into())); }
+        self.send_exact(at, message, request, false).map_err(|error| match error {
+            t3::Error::Other(ref message) if message == "HTTP 404 from T3 Code" =>
+                chief::Delivery::NotSent("T3 Code forgot its connection. Try approving again.".into()),
+            _ => chief::Delivery::Uncertain,
+        })
     }
 
-    fn send_exact(&self, at: &ThreadRef, message: &str, request: &str, retry: bool) -> Result<(), String> {
-        if message.trim().is_empty() { return Err("The message is empty".into()); }
+    fn send_exact(&self, at: &ThreadRef, message: &str, request: &str, retry: bool) -> Result<(), t3::Error> {
+        if message.trim().is_empty() { return Err(t3::Error::Other("The message is empty".into())); }
         let mut args = json!({ "threadId": at.thread, "message": message, "mode": "auto", "clientRequestId": request });
         if !at.environment.is_empty() { args["environmentId"] = at.environment.clone().into(); }
         if retry { self.t3.call("t3_thread_send", args)?; }
@@ -797,15 +801,21 @@ impl Hub {
         result
     }
 
-    pub fn add_chief_task(&self, project: &str, id: &str, title: &str) -> Result<(), String> {
-        self.project(project)?;
+    pub fn add_chief_task(&self, project: &str, id: &str, title: &str) -> Result<(), chief::Delivery> {
+        self.project(project).map_err(chief::Delivery::NotSent)?;
         let mut saved = self.saved.lock().unwrap();
         let prior = saved.tasks.get(project).cloned();
-        tasks::change(saved.tasks.entry(project.into()).or_default(), "add", id, title, now_ms())?;
-        if let Err(problem) = store::save("board.json", &*saved) {
+        tasks::change(saved.tasks.entry(project.into()).or_default(), "add", id, title, now_ms()).map_err(chief::Delivery::NotSent)?;
+        if store::save("board.json", &*saved).is_err() {
+            // A rename can succeed before its directory sync fails. Check the file
+            // before treating a save error as proof that nothing was written.
+            let current: Saved = store::read_in(&store::home(), "board.json").map_err(|_| chief::Delivery::Uncertain)?;
+            if current.tasks.get(project).is_some_and(|list| list.iter().any(|t| t.id == id)) {
+                return Err(chief::Delivery::Uncertain);
+            }
             if let Some(list) = prior { saved.tasks.insert(project.into(), list); }
             else { saved.tasks.remove(project); }
-            return Err(problem);
+            return Err(chief::Delivery::NotSent("The task could not be saved. Try approving again.".into()));
         }
         Ok(())
     }
