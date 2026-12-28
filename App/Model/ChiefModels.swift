@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// New hub fields can arrive independently across app and hub releases.
@@ -39,6 +40,7 @@ struct ChiefSnapshot: Decodable, Sendable {
     var nextBrief: Double?
     var recentAsks: [ChiefAnswer]
     var learning: ChiefLearning?
+    var omittedCount: Int
 
     var waiting: Int { suggestions.count { $0.status == "waiting" } + notesToCheck.count }
     var payer: String { whoPays == "key" ? "Your Claude API credits" : "Your Claude plan" }
@@ -55,7 +57,7 @@ struct ChiefSnapshot: Decodable, Sendable {
         nextWake = f.optional("nextWake"); nextBrief = f.optional("nextBrief")
         let last: ChiefAnswer? = f.optional("lastAsk")
         recentAsks = f.get("recentAsks", last.map { [$0] } ?? [])
-        learning = f.optional("learning")
+        learning = f.optional("learning"); omittedCount = f.get("omittedCount", 0)
     }
 }
 
@@ -104,6 +106,7 @@ struct ChiefBrief: Decodable, Sendable {
 
 struct ChiefSuggestion: Decodable, Identifiable, Sendable {
     var id: String
+    var revision: String?
     var project: String
     var kind: String
     var title: String
@@ -116,7 +119,7 @@ struct ChiefSuggestion: Decodable, Identifiable, Sendable {
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)
-        id = f.get("id", ""); project = f.get("project", ""); kind = f.get("kind", "")
+        id = f.get("id", ""); revision = f.optional("revision"); project = f.get("project", ""); kind = f.get("kind", "")
         title = f.get("title", ""); reason = f.get("reason", ""); text = f.get("text", "")
         session = f.optional("session"); status = f.get("status", "waiting"); decisionReason = f.get("decisionReason", "")
     }
@@ -124,6 +127,7 @@ struct ChiefSuggestion: Decodable, Identifiable, Sendable {
 
 struct ChiefMemory: Decodable, Identifiable, Sendable {
     var id: String
+    var revision: String?
     var scope: String
     var kind: String
     var text: String
@@ -135,7 +139,7 @@ struct ChiefMemory: Decodable, Identifiable, Sendable {
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)
-        id = f.get("id", ""); scope = f.get("scope", ""); kind = f.get("kind", "fact")
+        id = f.get("id", ""); revision = f.optional("revision"); scope = f.get("scope", ""); kind = f.get("kind", "fact")
         text = f.get("text", ""); from = f.get("from", ""); until = f.get("until", "")
         repeats = f.get("repeats", 0); repeatsEntry = f.optional("repeatsEntry")
         evidence = f.get("evidence", [])
@@ -257,6 +261,8 @@ struct ChiefReply: Decodable, Sendable {
     var ok: Bool?
     var status: String
     var reason: String
+    var unresolved: Bool { status.hasPrefix("mayHave") }
+    var known: Bool { !unresolved && (ok != nil || ["approved", "declined", "waiting"].contains(status)) }
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)
@@ -274,6 +280,75 @@ struct ChiefCommand: Encodable, Sendable {
     var kind: String?
     var scope: String?
     var until: String?
+    var revision: String?
+
+    static func suggestion(_ action: String, shown: ChiefSuggestion, text: String?, reason: String?) -> Self {
+        Self(action: action, id: shown.id, text: text, reason: reason, revision: shown.revision)
+    }
+
+    static func note(_ action: String, shown: ChiefMemory, text: String? = nil, kind: String? = nil, until: String? = nil) -> Self {
+        Self(action: action, id: shown.id, text: text, kind: kind, scope: shown.scope, until: until, revision: shown.revision)
+    }
+}
+
+struct ChiefLearningChoice: Encodable, Equatable, Sendable {
+    let folders: [String]
+    let cap: Double
+
+    init(folders: Set<String>, cap: Double) {
+        self.folders = folders.sorted()
+        self.cap = cap
+    }
+}
+
+struct ChiefLearningOffer: Identifiable, Sendable {
+    let choice: ChiefLearningChoice
+    let names: [String]
+    let estimate: ChiefEstimate
+
+    var id: String { estimate.estimateId }
+    var summary: String {
+        "\(estimate.messages) messages. About \(chiefCost(estimate.estimateDollars)), never more than \(chiefCost(estimate.capDollars))."
+    }
+}
+
+/// Written before a request is sent. Only fingerprints and request ids are stored.
+struct ChiefRequests {
+    let file: URL
+
+    func fingerprint(board: String, method: String, path: String, body: Data) throws -> String {
+        let data = try JSONEncoder().encode([board, method, path, body.base64EncodedString()])
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func begin(_ fingerprint: String) throws -> String {
+        var pending = try read()
+        if let prior = pending[fingerprint] { return prior }
+        guard pending.count < 512 else {
+            throw BoardError(text: "Too many changes are awaiting confirmation. Retry an earlier change first.")
+        }
+        let id = UUID().uuidString
+        pending[fingerprint] = id
+        try write(pending)
+        return id
+    }
+
+    func resolve(_ fingerprint: String, id: String) throws {
+        var pending = try read()
+        guard pending[fingerprint] == id else { return }
+        pending.removeValue(forKey: fingerprint)
+        try write(pending)
+    }
+
+    private func read() throws -> [String: String] {
+        do { return try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [:] }
+    }
+
+    private func write(_ pending: [String: String]) throws {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(pending).write(to: file, options: .atomic)
+    }
 }
 
 func chiefCost(_ dollars: Double) -> String {

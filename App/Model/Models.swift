@@ -230,6 +230,8 @@ struct BoardSettings: Codable, Sendable {
     var summariesToday = 0
     var summaryLimit = 0
     var tokensToday: Double = 0
+    var summaryDollarsToday: Double?
+    var summaryDollarsThisMonth: Double?
 }
 
 struct Fact: Codable, Hashable, Sendable {

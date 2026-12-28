@@ -8,6 +8,7 @@ struct ChiefNotesGroup: View {
     @State private var expanded = true
     @State private var confirming = false
     @State private var keeping = false
+    @State private var shownNotes: [ChiefNote] = []
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
@@ -17,7 +18,7 @@ struct ChiefNotesGroup: View {
                     if note.id != notes.last?.id { Divider() }
                 }
                 if notes.count > 1 {
-                    Button("Keep all in \(name)") { confirming = true }
+                    Button("Keep all in \(name)") { shownNotes = notes; confirming = true }
                         .buttonStyle(.glass).disabled(keeping)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, OrivSpacing.medium)
@@ -25,19 +26,16 @@ struct ChiefNotesGroup: View {
             Text("\(name) · \(notes.count)").font(Look.name).foregroundStyle(Look.ink)
         }
         .solidCard()
-        .confirmationDialog("Keep \(notes.count) notes in \(name)?", isPresented: $confirming, titleVisibility: .visible) {
+        .confirmationDialog("Keep \(shownNotes.count) notes in \(name)?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Keep these notes", action: keepGroup)
         } message: { Text("The notes shown in this group will be saved together.") }
     }
 
     private func keepGroup() {
         keeping = true
-        let group = notes
+        let shown = shownNotes
         Task {
-            _ = await model.attempt {
-                for note in group { try await model.chiefAction("/v1/chief/note", ChiefCommand(action: "keep", id: note.id), refreshAfter: false) }
-            }
-            await model.refresh()
+            _ = await model.attempt(refreshAfter: false) { try await model.keepChiefNotes(shown) }
             keeping = false
         }
     }
@@ -46,7 +44,7 @@ struct ChiefNotesGroup: View {
 private struct ChiefNoteRow: View {
     @Environment(BoardModel.self) private var model
     var note: ChiefNote
-    @State private var editing = false
+    @State private var editing: ChiefNote?
     @State private var changing = false
 
     var body: some View {
@@ -61,16 +59,15 @@ private struct ChiefNoteRow: View {
                 }
             }
             ChiefButtons {
-                Button("Keep") { change(ChiefCommand(action: "keep", id: note.id)) }.accessibilityLabel("Keep note: \(note.text)")
-                Button("Edit") { editing = true }.accessibilityLabel("Edit note: \(note.text)")
-                Button("Remove", role: .destructive) { change(ChiefCommand(action: "remove", id: note.id)) }
+                Button("Keep") { change(.note("keep", shown: note)) }.accessibilityLabel("Keep note: \(note.text)")
+                Button("Edit") { editing = note }.accessibilityLabel("Edit note: \(note.text)")
+                Button("Remove", role: .destructive) { change(.note("remove", shown: note)) }
                     .accessibilityLabel("Remove note: \(note.text)")
             }.disabled(changing)
         }
-        .sheet(isPresented: $editing) {
-            ChiefMemoryEditor(title: "Edit note to check", text: note.text, kind: note.kind, until: note.until) { text, kind, until in
-                change(ChiefCommand(action: "edit", id: note.id, text: text, kind: kind, until: until))
-                editing = false
+        .sheet(item: $editing) { shown in
+            ChiefMemoryEditor(title: "Edit note to check", text: shown.text, kind: shown.kind, until: shown.until) { text, kind, until in
+                try await model.reviewChiefNote(.note("edit", shown: shown, text: text, kind: kind, until: until))
             }
         }
     }
@@ -79,7 +76,7 @@ private struct ChiefNoteRow: View {
         guard !changing else { return }
         changing = true
         Task {
-            _ = await model.attempt { try await model.chiefAction("/v1/chief/note", command) }
+            _ = await model.attempt(refreshAfter: false) { try await model.reviewChiefNote(command) }
             changing = false
         }
     }
@@ -105,6 +102,7 @@ struct ChiefBrainView: View {
     struct Editor: Identifiable {
         var id = UUID()
         var entry: ChiefMemory?
+        let scope: String
     }
 
     var body: some View {
@@ -128,7 +126,7 @@ struct ChiefBrainView: View {
                     } else {
                         Panel { ForEach(entries) { entry in row(entry) } }
                     }
-                    Button("Add entry") { editor = Editor() }.buttonStyle(.glass).disabled(changing)
+                    Button("Add entry") { editor = Editor(scope: scope) }.buttonStyle(.glass).disabled(changing || loading)
                 }
             }
             .navigationTitle("What it knows").toolbarTitleDisplayModeInline()
@@ -137,14 +135,16 @@ struct ChiefBrainView: View {
             .sheet(item: $editor) { item in
                 ChiefMemoryEditor(title: item.entry == nil ? "Add entry" : "Edit entry", text: item.entry?.text ?? "",
                                   kind: item.entry?.kind ?? "fact", until: item.entry?.until ?? "") { text, kind, until in
-                    change(ChiefCommand(action: item.entry == nil ? "add" : "edit", id: item.entry?.id,
-                                        text: text, kind: kind, scope: scope, until: until))
-                    editor = nil
+                    let command = item.entry.map { ChiefCommand.note("edit", shown: $0, text: text, kind: kind, until: until) }
+                        ?? ChiefCommand(action: "add", text: text, kind: kind, scope: item.scope, until: until)
+                    try await changeEntry(command)
                 }
             }
             .confirmationDialog("Remove this entry?", isPresented: Binding { deleting != nil } set: { if !$0 { deleting = nil } },
                                 presenting: deleting) { entry in
-                Button("Remove entry", role: .destructive) { change(ChiefCommand(action: "remove", id: entry.id, scope: entry.scope)) }
+                Button("Remove entry", role: .destructive) {
+                    Task { _ = await model.attempt(refreshAfter: false) { try await changeEntry(.note("remove", shown: entry)) } }
+                }
             } message: { entry in Text(verbatim: entry.text) }
         }
     }
@@ -161,7 +161,7 @@ struct ChiefBrainView: View {
                 Text("Use until \(entry.until)").font(.caption).foregroundStyle(Look.ink3)
             }
             ChiefButtons {
-                Button("Edit") { editor = Editor(entry: entry) }.accessibilityLabel("Edit entry: \(entry.text)")
+                Button("Edit") { editor = Editor(entry: entry, scope: entry.scope) }.accessibilityLabel("Edit entry: \(entry.text)")
                 Button("Remove", role: .destructive) { deleting = entry }.accessibilityLabel("Remove entry: \(entry.text)")
             }.disabled(changing)
         }
@@ -185,12 +185,16 @@ struct ChiefBrainView: View {
         }
     }
 
-    private func change(_ command: ChiefCommand) {
+    private func changeEntry(_ command: ChiefCommand) async throws {
+        guard !changing else { return }
         changing = true
-        Task {
-            _ = await model.attempt { try await model.chiefAction("/v1/chief/brain", command) }
+        defer { changing = false }
+        do {
+            try await model.chiefAction("/v1/chief/brain", command, refreshAfter: false)
             await read(scope)
-            changing = false
+        } catch {
+            if (error as? BoardError)?.text == BoardError.changed { await read(scope) }
+            throw error
         }
     }
 }
@@ -200,29 +204,47 @@ private struct ChiefMemoryEditor: View {
     @State var text: String
     @State var kind: String
     @State var until: String
-    var save: (String, String, String) -> Void
+    var save: (String, String, String) async throws -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var saving = false
+    @State private var problem: String?
 
     var body: some View {
         NavigationStack {
             Form {
+                if let problem { Text(problem).foregroundStyle(Look.warn) }
                 TextField("Entry", text: $text)
                 Picker("Kind", selection: $kind) {
                     ForEach(["fact", "preference", "decision", "lesson"], id: \.self) { Text($0.capitalized).tag($0) }
                 }
                 TextField("Use until (YYYY-MM-DD, optional)", text: $until)
             }
-            .formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
+            .disabled(saving).formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
             .navigationTitle(title).toolbarTitleDisplayModeInline()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save(text, kind, until) }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Save", action: commit).disabled(saving || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 540, minHeight: 300)
         #endif
+    }
+
+    private func commit() {
+        let draft = (text, kind, until)
+        saving = true
+        problem = nil
+        Task {
+            defer { saving = false }
+            do {
+                try await save(draft.0, draft.1, draft.2)
+                dismiss()
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
     }
 }

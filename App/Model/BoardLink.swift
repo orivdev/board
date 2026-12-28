@@ -6,6 +6,14 @@ struct BoardError: LocalizedError, Sendable {
     var unpaired = false
     var status: Int?
     var errorDescription: String? { text }
+    var refused: Bool { status.map { (400..<500).contains($0) && ![408, 425, 429].contains($0) } ?? false }
+    static let unclearStatus = 504
+    static let changed = "This changed. Read it again."
+
+    static func fromRelay(status: Int, body: Data) -> Self {
+        Self(text: String(data: body, encoding: .utf8) ?? "The Board had a problem",
+             unpaired: status == 401, status: status)
+    }
 }
 
 /// A way to reach the Board. Each call is one request and its answer.
@@ -22,7 +30,7 @@ enum ChiefKeyRoute {
     }
 
     static func allowRelay(_ path: String) throws {
-        if matches(path) { throw BoardError(text: "Use a direct Mac connection to change the Claude key") }
+        if matches(path) { throw BoardError(text: "Use a direct Mac connection to change the Claude key", status: 403) }
     }
 }
 

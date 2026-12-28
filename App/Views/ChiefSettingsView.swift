@@ -28,9 +28,14 @@ struct ChiefSettingsView: View {
     var body: some View {
         if let chief = model.board.chief {
             Form {
-                if let problem { Section { Text(problem).foregroundStyle(Look.warn) } }
+                if let problem {
+                    Section {
+                        Text(problem).foregroundStyle(Look.warn)
+                        if !loaded { Button("Try again") { Task { await load() } } }
+                    }
+                }
                 Section("Chief of staff") {
-                    Toggle("Watch my projects", isOn: $draft.on)
+                    Toggle("Watch my projects", isOn: $draft.on).disabled(!loaded || sending)
                     LabeledContent("Who pays", value: chief.payer)
                     LabeledContent("Today", value: "\(chief.runsToday) of \(chief.dailyRuns) runs · \(chiefCost(chief.dollarsToday))")
                     LabeledContent("This month", value: chief.runsThisMonth.map { "\($0) runs · \(chiefCost(chief.dollarsThisMonth))" } ?? chiefCost(chief.dollarsThisMonth))
@@ -40,12 +45,12 @@ struct ChiefSettingsView: View {
                     TextField("Thinking times (comma-separated)", text: $times)
                     TextField("Quiet hours start (HH:MM)", text: $draft.quiet[0])
                     TextField("Quiet hours end (HH:MM)", text: $draft.quiet[1])
-                }
+                }.disabled(!loaded || sending)
                 Section("Limits") {
                     TextField("Runs per day", value: $draft.dailyRuns, format: .number)
                     TextField("Dollars per day", value: $draft.dailyDollars, format: .number)
                     TextField("Dollars per run", value: $draft.runDollars, format: .number)
-                }
+                }.disabled(!loaded || sending)
                 Section("Public sites") {
                     ForEach(draft.sites.indices, id: \.self) { index in siteRow(index, health: chief.sites) }
                     Button("Add site") {
@@ -53,7 +58,7 @@ struct ChiefSettingsView: View {
                         site.project = model.board.projects.first?.id ?? ""
                         editingSite = SiteEdit(site: site)
                     }.disabled(model.board.projects.isEmpty)
-                }
+                }.disabled(!loaded || sending)
                 #if os(macOS)
                 Section("Learning") {
                     NavigationLink("Learn from history") { ChiefHistoryView() }
@@ -108,6 +113,7 @@ struct ChiefSettingsView: View {
 
     private func load() async {
         if loaded { return }
+        problem = nil
         do {
             if let sample { draft = sample }
             else { draft = try await model.chiefRead(ChiefConfiguration.self, "/v1/chief/settings") }
@@ -188,15 +194,13 @@ struct ChiefKeySettings: View {
                 LabeledContent("API key") {
                     SecureField("Paste your key", text: $key)
                         .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 320)
-                        .accessibilityLabel("Claude API key")
+                        .accessibilityLabel("Claude API key").disabled(waiting)
                 }.onDisappear { key = "" }
                 ChiefButtons {
                     Button("Save key") {
-                        let entered = key
-                        key = ""
-                        change(entered)
+                        change(key)
                     }.disabled(waiting || key.isEmpty)
-                    if chief.whoPays == "key" { Button("Remove key", role: .destructive) { key = ""; change(nil) }.disabled(waiting) }
+                    if chief.whoPays == "key" { Button("Remove key", role: .destructive) { change(nil) }.disabled(waiting) }
                 }
                 if !changed.isEmpty { Text(changed).font(.subheadline).foregroundStyle(Look.ok) }
             } else {
@@ -210,19 +214,15 @@ struct ChiefKeySettings: View {
     private func change(_ value: String?) {
         waiting = true
         changed = ""
-        var submission = value
-        let removing = value == nil
         Task {
+            defer { waiting = false }
             do {
-                try await model.changeClaudeKey(submission)
-                submission = nil
-                changed = removing ? "Key removed." : "Key saved."
-                await model.refresh()
+                try await model.changeClaudeKey(value)
+                if value == key { key = "" }
+                changed = value == nil ? "Key removed." : "Key saved."
             } catch {
-                submission = nil
                 model.notice = error.localizedDescription
             }
-            waiting = false
         }
     }
 }
@@ -255,12 +255,11 @@ struct ChiefLearningStatus: View {
 
 struct ChiefHistoryView: View {
     @Environment(BoardModel.self) private var model
-    @State var sample: ChiefHistory?
-    @State var sampleEstimate: ChiefEstimate?
     @State private var history: ChiefHistory?
     @State private var selected = Set<String>()
     @State private var cap = 3.0
-    @State private var estimate: ChiefEstimate?
+    @State private var offer: ChiefLearningOffer?
+    @State private var confirmedOffer: ChiefLearningOffer?
     @State private var busy = false
     @State private var problem: String?
     #if DEBUG
@@ -268,11 +267,13 @@ struct ChiefHistoryView: View {
     #endif
 
     init(sample: ChiefHistory? = nil, sampleEstimate: ChiefEstimate? = nil) {
-        self.sample = sample
-        self.sampleEstimate = sampleEstimate
+        let folders = sample?.folders.filter { $0.messages > 0 } ?? []
+        let selected = Set(folders.map(\.id))
         _history = State(initialValue: sample)
-        _selected = State(initialValue: Set(sample?.folders.filter { $0.messages > 0 }.map(\.id) ?? []))
-        _estimate = State(initialValue: sampleEstimate)
+        _selected = State(initialValue: selected)
+        _offer = State(initialValue: sampleEstimate.map {
+            ChiefLearningOffer(choice: ChiefLearningChoice(folders: selected, cap: 3.0), names: folders.map(\.folder), estimate: $0)
+        })
     }
 
     var body: some View {
@@ -302,12 +303,16 @@ struct ChiefHistoryView: View {
                                 capField
                             }
                             Button("Estimate cost", action: price).buttonStyle(.glass).disabled(selected.isEmpty || busy || cap <= 0)
-                            if let estimate {
+                            if let offer, offer.choice == choice {
+                                let estimate = offer.estimate
                                 VStack(alignment: .leading, spacing: OrivSpacing.small) {
                                     Text("About \(chiefCost(estimate.estimateDollars))").font(Look.name).foregroundStyle(Look.ink)
-                                    Text("Maximum budget \(chiefCost(estimate.capDollars)) · \(estimate.messages) messages in \(estimate.parts) parts")
+                                    Text("Never more than \(chiefCost(estimate.capDollars)) · \(estimate.messages) messages in \(estimate.parts) parts")
                                         .font(.subheadline).foregroundStyle(Look.ink2)
-                                    Button("Start learning") { start(estimate) }.mainButton()
+                                    Button("Start learning") {
+                                        problem = nil
+                                        confirmedOffer = offer
+                                    }.mainButton()
                                         .disabled(busy || estimate.messages == 0 || estimate.estimateId.isEmpty ||
                                                   ["queued", "running"].contains(model.board.chief?.learning?.status ?? ""))
                                 }
@@ -318,8 +323,28 @@ struct ChiefHistoryView: View {
             }
         }
         .navigationTitle("Learn from history").toolbarTitleDisplayModeInline()
-        .onAppear {
-            if let sample { history = sample; selected = Set(sample.folders.filter { $0.messages > 0 }.map(\.id)); estimate = sampleEstimate }
+        .sheet(item: $confirmedOffer) { reviewed in
+            NavigationStack {
+                VStack(alignment: .leading, spacing: OrivSpacing.medium) {
+                    Text(reviewed.summary).font(Look.name)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: OrivSpacing.small) {
+                            ForEach(Array(reviewed.names.enumerated()), id: \.offset) { _, name in
+                                Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                            }
+                        }
+                    }
+                    if let problem { Text(problem).foregroundStyle(Look.warn) }
+                }
+                .padding(OrivSpacing.large)
+                .navigationTitle("Start learning from these folders?")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { confirmedOffer = nil }.disabled(busy) }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Start learning") { start(reviewed) }.disabled(busy)
+                    }
+                }
+            }.frame(minWidth: 520, minHeight: 300)
         }
     }
 
@@ -332,16 +357,19 @@ struct ChiefHistoryView: View {
         #endif
     }
 
+    private var choice: ChiefLearningChoice { ChiefLearningChoice(folders: selected, cap: cap) }
+
     private var editableCap: some View {
         TextField("Maximum dollars", value: $cap, format: .number)
             .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
-            .frame(maxWidth: 120).onChange(of: cap) { _, _ in estimate = nil }
+            .frame(maxWidth: 120).disabled(busy).onChange(of: cap) { _, _ in offer = nil }
     }
 
     private func folderRow(_ folder: ChiefHistory.Folder) -> some View {
         Toggle(isOn: Binding { selected.contains(folder.id) } set: { value in
+            guard !busy else { return }
             if value { selected.insert(folder.id) } else { selected.remove(folder.id) }
-            estimate = nil
+            offer = nil
         }) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: folder.name).font(Look.name).foregroundStyle(Look.ink)
@@ -349,29 +377,32 @@ struct ChiefHistoryView: View {
                 Text("\(folder.provider) · \(folder.messages) messages · \(folder.first) to \(folder.last)")
                     .font(.subheadline).foregroundStyle(Look.ink2)
             }
-        }.toggleStyle(.checkbox).accessibilityLabel("Choose \(folder.name) from \(folder.provider)")
+        }.toggleStyle(.checkbox).disabled(busy).accessibilityLabel("Choose \(folder.name) from \(folder.provider)")
     }
 
     private func scan() {
         work {
             history = try await model.chiefRead(ChiefHistory.self, "/v1/chief/history/scan")
             selected.removeAll()
-            estimate = nil
+            offer = nil
         }
     }
 
     private func price() {
-        struct Request: Encodable { let folders: [String]; let cap: Double }
+        let selectedChoice = choice
+        let names = history?.folders.filter { selectedChoice.folders.contains($0.id) }.map(\.folder) ?? []
         work {
-            estimate = try await model.chiefWrite(ChiefEstimate.self, "/v1/chief/history/estimate", body: Request(folders: selected.sorted(), cap: cap), refreshAfter: false)
+            let result = try await model.estimateChiefLearning(selectedChoice, names: names)
+            if result.choice == choice { offer = result }
         }
     }
 
-    private func start(_ estimate: ChiefEstimate) {
+    private func start(_ reviewed: ChiefLearningOffer) {
+        guard reviewed.choice == choice, reviewed.estimate.estimateId == offer?.estimate.estimateId else { return }
         work {
-            let reply = try await model.chiefWrite(ChiefReply.self, "/v1/chief/history/learn", body: ["estimateId": estimate.estimateId])
-            guard reply.ok == true else { throw BoardError(text: "The Board could not confirm the history review") }
-            self.estimate = nil
+            try await model.startChiefLearning(reviewed)
+            confirmedOffer = nil
+            offer = nil
         }
     }
 

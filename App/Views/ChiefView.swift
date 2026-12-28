@@ -46,6 +46,9 @@ struct ChiefView: View {
                     brief(chief)
                     suggestions(chief)
                     notes(chief.notesToCheck)
+                    if chief.omittedCount > 0 {
+                        Text("\(chief.omittedCount) older items are hidden.").font(.subheadline).foregroundStyle(Look.ink3)
+                    }
                     ChiefAskView(answers: chief.recentAsks)
                     SectionBox("What it knows") {
                         Panel {
@@ -76,7 +79,7 @@ struct ChiefView: View {
             Button("Switch on the Chief") {
                 changing = true
                 Task {
-                    _ = await model.attempt {
+                    _ = await model.attempt(refreshAfter: false) {
                         let reply = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": true])
                         if reply.ok != true { throw BoardError(text: "The Board did not confirm the change") }
                     }
@@ -229,9 +232,10 @@ struct ChiefSuggestionRow: View {
     @State private var sending = false
     @State private var status = ""
 
-    private enum Editor: String, Identifiable {
-        case edit, decline
-        var id: String { rawValue }
+    private struct Editor: Identifiable {
+        let id = UUID()
+        let shown: ChiefSuggestion
+        let declining: Bool
     }
 
     private var action: String { suggestion.message ? "Send" : "Add task" }
@@ -268,41 +272,47 @@ struct ChiefSuggestionRow: View {
                 let problem = status.isEmpty ? suggestion.decisionReason : status
                 if !problem.isEmpty { Text(problem).font(.subheadline).foregroundStyle(Look.warn) }
                 ChiefButtons {
-                    Button(action) { decide("approve") }.accessibilityLabel("\(action): \(suggestion.title)")
+                    Button(action) { decide("approve", shown: suggestion) }.accessibilityLabel("\(action): \(suggestion.title)")
                     Button("Edit") {
                         draft = suggestion.message ? suggestion.text : suggestion.title
-                        editor = .edit
+                        editor = Editor(shown: suggestion, declining: false)
                     }.accessibilityLabel("Edit \(suggestion.title)")
-                    Button("Decline") { draft = ""; editor = .decline }.accessibilityLabel("Decline \(suggestion.title)")
+                    Button("Decline") { draft = ""; editor = Editor(shown: suggestion, declining: true) }.accessibilityLabel("Decline \(suggestion.title)")
                 }.disabled(sending)
             }
         }
-        .sheet(item: $editor) { mode in
+        .sheet(item: $editor) { item in
             ChiefTextSheet(
-                title: mode == .edit ? "Edit suggestion" : "Decline suggestion",
-                field: mode == .decline ? "Reason (optional)" : suggestion.message ? "Message" : "Task title",
-                action: mode == .decline ? "Decline" : action,
-                text: $draft, optional: mode == .decline
+                title: item.declining ? "Decline suggestion" : "Edit suggestion",
+                field: item.declining ? "Reason (optional)" : item.shown.message ? "Message" : "Task title",
+                action: item.declining ? "Decline" : item.shown.message ? "Send" : "Add task",
+                text: $draft, optional: item.declining, busy: sending, problem: status
             ) {
-                editor = nil
-                if mode == .decline { decide("decline", reason: draft) } else { decide("approve", text: draft) }
+                if item.declining { decide("decline", shown: item.shown, reason: draft) }
+                else { decide("approve", shown: item.shown, text: draft) }
             }
         }
     }
 
-    private func decide(_ action: String, text: String? = nil, reason: String? = nil) {
+    private func decide(_ action: String, shown: ChiefSuggestion, text: String? = nil, reason: String? = nil) {
         guard !sending else { return }
         sending = true
         status = ""
         Task {
             defer { sending = false }
             do {
-                let reply = try await model.chiefAction("/v1/chief/suggestion", ChiefCommand(action: action, id: suggestion.id, text: text, reason: reason))
+                let reply = try await model.decideChief(action, shown: shown, text: text, reason: reason)
                 switch reply.status {
-                case "approved": result(suggestion.message ? "Message sent." : "Task added.")
-                case "declined": result("Suggestion declined.")
-                case "waiting": status = reply.reason
-                default: break
+                case "approved":
+                    result(shown.message ? "Message sent." : "Task added.")
+                    editor = nil
+                case "declined":
+                    result("Suggestion declined.")
+                    editor = nil
+                case "waiting":
+                    status = reply.reason
+                default:
+                    status = "The Board could not confirm the change. Check the suggestion before trying again."
                 }
             } catch {
                 status = error.localizedDescription
@@ -317,18 +327,23 @@ struct ChiefTextSheet: View {
     var action: String
     @Binding var text: String
     var optional = false
+    var busy = false
+    var problem = ""
     var save: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            Form { TextField(field, text: $text, axis: .vertical).lineLimit(3...10) }
+            Form {
+                if !problem.isEmpty { Text(problem).foregroundStyle(Look.warn) }
+                TextField(field, text: $text, axis: .vertical).lineLimit(3...10).disabled(busy)
+            }
                 .formStyle(.grouped).scrollContentBackground(.hidden).background(Look.canvas)
                 .navigationTitle(title).toolbarTitleDisplayModeInline()
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(action, action: save).disabled(!optional && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(action, action: save).disabled(busy || (!optional && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                     }
                 }
         }
@@ -386,11 +401,14 @@ struct ChiefAskView: View {
     }
 
     private func ask() {
+        guard !sending else { return }
+        let submitted = question
         sending = true
         Task {
-            if await model.attempt({
-                _ = try await model.chiefWrite(ChiefReply.self, "/v1/chief/ask", body: ["question": question])
-            }) { queued = true; question = "" }
+            if await model.attempt(refreshAfter: false, { try await model.askChief(submitted) }) {
+                queued = true
+                if question == submitted { question = "" }
+            }
             sending = false
         }
     }

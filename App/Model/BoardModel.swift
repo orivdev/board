@@ -18,10 +18,14 @@ final class BoardModel {
     private(set) var problem: String?
     private(set) var link: (any BoardLink)?
     var notice: String?
-    @ObservationIgnored private var chiefRequests: [String: [Data: String]] = [:]
+    @ObservationIgnored private var storageDirectory = URL.applicationSupportDirectory
+    @ObservationIgnored private var fixtureAddress: String?
+    private var chiefRequests: ChiefRequests {
+        ChiefRequests(file: storageDirectory.appending(path: "chief-requests.json"))
+    }
 
     private static let addressKey = "address"
-    private var cache: URL { URL.applicationSupportDirectory.appending(path: "board.json") }
+    private var cache: URL { storageDirectory.appending(path: "board.json") }
 
     init() {
         #if os(macOS)
@@ -53,9 +57,16 @@ final class BoardModel {
         phase = .ready
         Look.share(board.projects.map(\.name))
     }
+
+    init(testLink: any BoardLink, address: String, storage: URL) {
+        phase = .ready
+        link = testLink
+        fixtureAddress = address
+        storageDirectory = storage
+    }
     #endif
 
-    var address: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }
+    var address: String { fixtureAddress ?? UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }
 
     /// What the address says when this device goes through iCloud.
     static let cloud = "iCloud"
@@ -150,7 +161,6 @@ final class BoardModel {
         UserDefaults.standard.removeObject(forKey: Self.addressKey)
         try? FileManager.default.removeItem(at: cache)
         link = nil
-        chiefRequests.removeAll()
         startRelay()
         board = Snapshot()
         phase = .unpaired
@@ -214,10 +224,10 @@ final class BoardModel {
     }
 
     /// For buttons: shows what went wrong instead of throwing.
-    func attempt(_ work: () async throws -> Void) async -> Bool {
+    func attempt(refreshAfter: Bool = true, _ work: () async throws -> Void) async -> Bool {
         do {
             try await work()
-            await refresh()
+            if refreshAfter { await refresh() }
             return true
         } catch {
             notice = error.localizedDescription
@@ -236,35 +246,80 @@ final class BoardModel {
     /// request id if it is retried, independently of an iCloud record's id.
     func chiefWrite<T: Decodable>(_ type: T.Type, _ path: String, method: String = "POST",
                                   body: some Encodable, refreshAfter: Bool = true) async throws -> T {
+        try ChiefKeyRoute.allowRelay(path)
         guard let link else { throw BoardError(text: "Not connected to the Board") }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let identity = try encoder.encode(body)
-        let route = method + path
-        var payload = try JSONSerialization.jsonObject(with: identity) as? [String: Any] ?? [:]
-        let id = chiefRequests[route]?[identity] ?? UUID().uuidString
-        chiefRequests[route, default: [:]][identity] = id
+        let ledger = chiefRequests
+        let fingerprint = try ledger.fingerprint(board: address, method: method, path: path, body: identity)
+        guard var payload = try JSONSerialization.jsonObject(with: identity) as? [String: Any] else {
+            throw BoardError(text: "The Chief request could not be prepared")
+        }
+        let id = try ledger.begin(fingerprint)
         payload["request"] = id
         let raw: Data
         do {
             raw = try await link.call(method, path, body: JSONSerialization.data(withJSONObject: payload))
-        } catch let error as BoardError where error.status != nil {
-            chiefRequests[route]?.removeValue(forKey: identity)
+        } catch let error as BoardError where error.refused {
+            try? ledger.resolve(fingerprint, id: id)
+            if refreshAfter && error.text == BoardError.changed { await refresh() }
             throw error
         }
         let result = try JSONDecoder().decode(type, from: raw)
-        chiefRequests[route]?.removeValue(forKey: identity)
+        if (result as? ChiefReply)?.known != false, (result as? ChiefEstimate)?.estimateId.isEmpty != true {
+            try? ledger.resolve(fingerprint, id: id)
+        }
         if refreshAfter { await refresh() }
         return result
     }
 
     @discardableResult
     func chiefAction(_ path: String, _ command: ChiefCommand, refreshAfter: Bool = true) async throws -> ChiefReply {
+        if command.id != nil && command.revision?.isEmpty != false {
+            if refreshAfter { await refresh() }
+            throw BoardError(text: BoardError.changed, status: 409)
+        }
         let answer = try await chiefWrite(ChiefReply.self, path, body: command, refreshAfter: refreshAfter)
-        if answer.ok == false {
+        if answer.ok == false || (!answer.known && !answer.unresolved) {
             throw BoardError(text: answer.reason.isEmpty ? "The Board could not confirm the change. Check before trying again." : answer.reason)
         }
         return answer
+    }
+
+    func decideChief(_ action: String, shown: ChiefSuggestion, text: String? = nil, reason: String? = nil) async throws -> ChiefReply {
+        try await chiefAction("/v1/chief/suggestion", .suggestion(action, shown: shown, text: text, reason: reason))
+    }
+
+    func reviewChiefNote(_ command: ChiefCommand) async throws {
+        try await chiefAction("/v1/chief/note", command)
+    }
+
+    func keepChiefNotes(_ shown: [ChiefNote]) async throws {
+        do {
+            for note in shown {
+                try await chiefAction("/v1/chief/note", .note("keep", shown: note), refreshAfter: false)
+            }
+        } catch {
+            await refresh()
+            throw error
+        }
+        await refresh()
+    }
+
+    func askChief(_ question: String) async throws {
+        let reply = try await chiefWrite(ChiefReply.self, "/v1/chief/ask", body: ["question": question])
+        guard reply.ok == true else { throw BoardError(text: "The Board could not confirm the question") }
+    }
+
+    func estimateChiefLearning(_ choice: ChiefLearningChoice, names: [String]) async throws -> ChiefLearningOffer {
+        let estimate = try await chiefWrite(ChiefEstimate.self, "/v1/chief/history/estimate", body: choice, refreshAfter: false)
+        return ChiefLearningOffer(choice: choice, names: names, estimate: estimate)
+    }
+
+    func startChiefLearning(_ offer: ChiefLearningOffer) async throws {
+        let reply = try await chiefWrite(ChiefReply.self, "/v1/chief/history/learn", body: ["estimateId": offer.estimate.estimateId])
+        guard reply.ok == true else { throw BoardError(text: "The Board could not confirm the history review") }
     }
 
     #if os(macOS)
@@ -276,19 +331,32 @@ final class BoardModel {
     }
 
     func changeClaudeKey(_ key: String?) async throws {
-        try await Self.sendClaudeKey(key, through: link)
+        guard canChangeClaudeKey else { throw BoardError(text: "Use a direct Mac connection to change the Claude key") }
+        let path = ChiefKeyRoute.path
+        let ledger = chiefRequests
+        let fingerprint = try ledger.fingerprint(board: address, method: key == nil ? "DELETE" : "PUT", path: path, body: Data((key ?? "").utf8))
+        let id = try ledger.begin(fingerprint)
+        do {
+            try await Self.sendClaudeKey(key, through: link, request: id)
+            try? ledger.resolve(fingerprint, id: id)
+            await refresh()
+        } catch let error as BoardError where error.refused {
+            try? ledger.resolve(fingerprint, id: id)
+            throw error
+        }
     }
 
-    /// Key requests never go through the mutation cache or a protocol-typed relay.
-    static func sendClaudeKey(_ key: String?, through link: (any BoardLink)?) async throws {
+    /// Only a direct Mac connection can send a key. The key stays in the request body.
+    static func sendClaudeKey(_ key: String?, through link: (any BoardLink)?, request: String = UUID().uuidString) async throws {
         guard let direct = link as? DirectLink, !direct.relayed else {
-            throw BoardError(text: "Use a direct Mac connection to change the Claude key")
+            throw BoardError(text: "Use a direct Mac connection to change the Claude key", status: 403)
         }
-        var body = ["request": UUID().uuidString]
+        var body = ["request": request]
         if let key { body["key"] = key }
         let raw = try await direct.call(key == nil ? "DELETE" : "PUT", ChiefKeyRoute.path, body: try JSONEncoder().encode(body))
-        if try JSONDecoder().decode(ChiefReply.self, from: raw).ok != true {
-            throw BoardError(text: "The Board could not confirm the key change")
+        let answer = try JSONDecoder().decode(ChiefReply.self, from: raw)
+        if answer.ok != true {
+            throw BoardError(text: "The Board could not confirm the key change", status: answer.known ? 400 : nil)
         }
     }
     #endif

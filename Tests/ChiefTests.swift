@@ -50,3 +50,79 @@ import Testing
         #expect(throws: Never.self) { try ChiefKeyRoute.allowRelay("/v1/chief/note") }
     }
 }
+
+private actor ChiefFixtureLink: BoardLink {
+    private var responses: [Int]
+    private(set) var snapshots = 0
+    private(set) var requests: [[String: String]] = []
+
+    init(_ responses: [Int]) { self.responses = responses }
+
+    func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if path == "/v1/snapshot" {
+            snapshots += 1
+            return Data(#"{"version":1,"at":1,"projects":[]}"#.utf8)
+        }
+        requests.append(try JSONDecoder().decode([String: String].self, from: body ?? Data()))
+        let status = responses.isEmpty ? 200 : responses.removeFirst()
+        if status != 200 {
+            throw BoardError(text: status == 409 ? BoardError.changed : "Unclear", status: status)
+        }
+        return Data(#"{"ok":true}"#.utf8)
+    }
+}
+
+extension ChiefTests {
+    @Test func relayPreservesUnclearAndRefusedOutcomes() {
+        let timeout = CloudRelay.relayStatus(for: BoardError(text: "No answer"))
+        let refused = CloudRelay.relayStatus(for: BoardError(text: BoardError.changed, status: 409))
+        #expect(timeout == 504)
+        #expect(!BoardError.fromRelay(status: timeout, body: Data("No answer".utf8)).refused)
+        #expect(refused == 409)
+        #expect(BoardError.fromRelay(status: refused, body: Data(BoardError.changed.utf8)).refused)
+    }
+
+    @Test func retriesReuseTheRequestIdAfterRestartAndRefreshOnceAfterSuccess() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let link = ChiefFixtureLink([504, 200, 200])
+        let beforeRestart = BoardModel(testLink: link, address: "fixture", storage: storage)
+        await #expect(throws: BoardError.self) { try await beforeRestart.askChief("What moved?") }
+        let stored = try String(contentsOf: storage.appending(path: "chief-requests.json"), encoding: .utf8)
+        #expect(!stored.contains("What moved?"))
+        #expect(await link.snapshots == 0)
+        let reopened = BoardModel(testLink: link, address: "fixture", storage: storage)
+        try await reopened.askChief("What moved?")
+        #expect(await link.snapshots == 1)
+        try await reopened.askChief("What moved?")
+        #expect(await link.snapshots == 2)
+        let ids = await link.requests.compactMap { $0["request"] }
+        #expect(ids.count == 3)
+        #expect(ids[0] == ids[1])
+        #expect(ids[1] != ids[2])
+    }
+
+    @Test func keepAllSendsOnlyTheShownRevisionsAndRefreshesOnceOnAStaleNote() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let link = ChiefFixtureLink([200, 409])
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let notes = try JSONDecoder().decode([ChiefNote].self, from: Data(#"[{"id":"a","revision":"shown-a"},{"id":"b","revision":"shown-b"}]"#.utf8))
+        await #expect(throws: BoardError.self) { try await model.keepChiefNotes(notes) }
+        #expect(await link.snapshots == 1)
+        #expect(await link.requests.compactMap { $0["revision"] } == ["shown-a", "shown-b"])
+    }
+
+    @Test func learningOfferBindsTheFoldersAndCapShownForConfirmation() throws {
+        let estimate = try JSONDecoder().decode(ChiefEstimate.self, from: Data(
+            #"{"estimateId":"one","messages":42,"estimateDollars":1.20,"capDollars":2.50}"#.utf8))
+        let choice = ChiefLearningChoice(folders: ["studio", "catalog"], cap: 2.50)
+        let offer = ChiefLearningOffer(choice: choice, names: ["/Work/Studio", "/Work/Catalog"], estimate: estimate)
+        #expect(offer.choice.folders == ["catalog", "studio"])
+        #expect(offer.choice != ChiefLearningChoice(folders: ["catalog"], cap: 2.50))
+        #expect(offer.choice != ChiefLearningChoice(folders: ["studio", "catalog"], cap: 3))
+        #expect(offer.names == ["/Work/Studio", "/Work/Catalog"])
+        #expect(offer.summary.contains("42 messages"))
+        #expect(offer.summary.contains("never more than"))
+    }
+}

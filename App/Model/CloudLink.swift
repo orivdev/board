@@ -61,11 +61,11 @@ struct CloudLink: BoardLink {
             Task { try? await database.deleteRecord(withID: answer) }
             let status = record.encryptedValues["status"] as Int? ?? 0
             let data = try Cloud.unpack(record.encryptedValues["body"] as Data? ?? Data())
-            guard status == 200 else { throw BoardError(text: String(data: data, encoding: .utf8) ?? "The Board had a problem", unpaired: status == 401, status: status) }
+            guard status == 200 else { throw BoardError.fromRelay(status: status, body: data) }
             return data
         }
         _ = try? await database.deleteRecord(withID: request.recordID)
-        throw BoardError(text: "The Mac that passes messages on didn't answer in time. Look at the chat before you send it again.")
+        throw BoardError(text: "The Mac that passes messages on didn't answer in time. Look at the chat before you send it again.", status: BoardError.unclearStatus)
     }
 
     /// The one-time code travels the same way; no key exists yet.
@@ -150,24 +150,31 @@ actor CloudRelay {
         if seen.count > 5000 { seen.removeAll() }
     }
 
+    static func relayStatus(for error: any Error) -> Int {
+        guard let board = error as? BoardError, board.refused else { return BoardError.unclearStatus }
+        return board.unpaired ? 401 : board.status ?? 400
+    }
+
     private func answer(_ request: CKRecord, _ database: CKDatabase) async {
         let values = request.encryptedValues
         let id = request.recordID.recordName.replacingOccurrences(of: "request-", with: "")
         let reply = CKRecord(recordType: Cloud.reply, recordID: CKRecord.ID(recordName: "reply-\(id)", zoneID: Cloud.zone.zoneID))
         var status = 200, data = Data()
         do {
-            guard let method = values["method"] as String?, let path = values["path"] as String?, path.hasPrefix("/v1/") else { throw BoardError(text: "The request could not be read") }
+            guard let method = values["method"] as String?, let path = values["path"] as String?, path.hasPrefix("/v1/") else { throw BoardError(text: "The request could not be read", status: 400) }
             try ChiefKeyRoute.allowRelay(path)
-            let body = try Cloud.unpack(values["body"] as Data? ?? Data())
+            guard let body = try? Cloud.unpack(values["body"] as Data? ?? Data()) else {
+                throw BoardError(text: "The request could not be read", status: 400)
+            }
             data = try await DirectLink(address: address, key: values["key"] as String? ?? "", relayed: true).call(method, path, body: body.isEmpty ? nil : body)
         } catch {
-            status = (error as? BoardError)?.unpaired == true ? 401 : 400
+            status = Self.relayStatus(for: error)
             data = Data(error.localizedDescription.utf8)
         }
         do {
             var packed = try Cloud.pack(data)
             // CloudKit takes at most 1 MB in one record.
-            if packed.count > 900_000 { status = 400; packed = try Cloud.pack(Data("That answer is too long to send through iCloud".utf8)) }
+            if packed.count > 900_000 { status = BoardError.unclearStatus; packed = try Cloud.pack(Data("That answer is too long to send through iCloud".utf8)) }
             reply.encryptedValues["status"] = status
             reply.encryptedValues["body"] = packed
             _ = try await database.save(reply)
