@@ -158,6 +158,25 @@ pub(super) fn due(settings: &Settings, state: &State, now: &Zoned, manual_brief:
     } else { None }
 }
 
+pub(super) fn next_brief(settings: &Settings, state: &State, now: &Zoned) -> Option<u64> {
+    if !settings.on || settings.daily_runs == 0 || micros(settings.daily_dollars.min(settings.run_dollars)) == 0 { return None; }
+    let zone = now.time_zone();
+    let earliest = millis(now).max(state.rest_until);
+    let mut date = zone.to_datetime(Timestamp::from_millisecond(earliest.try_into().ok()?).ok()?).date();
+    let today = now.date();
+    let (slots, funds) = state.available(settings, &today.to_string());
+    for _ in 0..3 {
+        if state.can_brief(&date.to_string()) && (date != today || (slots > 0 && funds > 0)) {
+            let next = local(date, time(&settings.brief_at), zone)?.max(earliest);
+            let allowed = leave_quiet(settings, next, zone)?;
+            let stamp = Timestamp::from_millisecond(allowed.try_into().ok()?).ok()?;
+            if zone.to_datetime(stamp).date() == date { return Some(allowed); }
+        }
+        date = date.tomorrow().ok()?;
+    }
+    None
+}
+
 pub(super) fn next_wake(settings: &Settings, state: &State, now: &Zoned) -> Option<u64> {
     if !settings.on || settings.daily_runs == 0 || micros(settings.daily_dollars.min(settings.run_dollars)) == 0 { return None; }
     let at = millis(now);
@@ -173,6 +192,10 @@ pub(super) fn next_wake(settings: &Settings, state: &State, now: &Zoned) -> Opti
     let change = state.events.iter().filter(|e| !matches!(e.kind.as_str(), "brief" | "ask"))
         .map(|e| e.at.saturating_add(COLLECT).max(state.last_run.saturating_add(BETWEEN))).min();
     let next = brief.min(change.unwrap_or(u64::MAX)).max(earliest);
+    leave_quiet(settings, next, zone)
+}
+
+fn leave_quiet(settings: &Settings, next: u64, zone: &jiff::tz::TimeZone) -> Option<u64> {
     let next_z = Timestamp::from_millisecond(next.try_into().ok()?).ok()?.to_zoned(zone.clone());
     if !quiet(settings, &next_z) { return Some(next); }
     let [start, end] = settings.quiet.each_ref().map(|t| time(t));

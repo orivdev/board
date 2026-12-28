@@ -4,6 +4,7 @@ import Security
 struct BoardError: LocalizedError, Sendable {
     var text: String
     var unpaired = false
+    var status: Int?
     var errorDescription: String? { text }
 }
 
@@ -12,28 +13,62 @@ protocol BoardLink: Sendable {
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data
 }
 
+enum ChiefKeyRoute {
+    static let path = "/v1/chief/key"
+    static let relayHeader = "X-Oriv-Relay"
+
+    static func matches(_ path: String) -> Bool {
+        URLComponents(string: path)?.path == Self.path
+    }
+
+    static func allowRelay(_ path: String) throws {
+        if matches(path) { throw BoardError(text: "Use a direct Mac connection to change the Claude key") }
+    }
+}
+
+private final class NoKeyRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// Directly over the network: this Mac, or a private network such as Tailscale.
 struct DirectLink: BoardLink {
     var address: URL
     var key: String
+    var relayed = false
 
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if relayed { try ChiefKeyRoute.allowRelay(path) }
         guard let url = URL(string: path, relativeTo: address) else { throw BoardError(text: "The address is not right") }
         var request = URLRequest(url: url, timeoutInterval: 60)
         request.httpMethod = method
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        if relayed { request.setValue("icloud", forHTTPHeaderField: ChiefKeyRoute.relayHeader) }
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            if ChiefKeyRoute.matches(path) {
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.httpShouldSetCookies = false
+                let session = URLSession(configuration: configuration)
+                defer { session.finishTasksAndInvalidate() }
+                (data, response) = try await session.data(for: request, delegate: NoKeyRedirects())
+            } else {
+                (data, response) = try await URLSession.shared.data(for: request)
+            }
         } catch let error as URLError where error.code != .cancelled {
             throw BoardError(text: "The Board isn't answering")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
+            if ChiefKeyRoute.matches(path) {
+                throw BoardError(text: "The Board refused the Claude key change", unpaired: status == 401, status: status)
+            }
             let said = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
-            throw BoardError(text: said ?? "The Board had a problem (\(status))", unpaired: status == 401)
+            throw BoardError(text: said ?? "The Board had a problem (\(status))", unpaired: status == 401, status: status)
         }
         return data
     }

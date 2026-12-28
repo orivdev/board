@@ -124,6 +124,11 @@ struct SettingsView: View {
                         }
                     }
                 } header: { Text("Devices") } footer: { if code != nil { Text("Open Oriv Board on the other device and enter this code. It works once, for 10 minutes.") } }
+                if model.board.chief != nil {
+                    Section {
+                        NavigationLink("Chief of staff") { ChiefSettingsView() }
+                    }
+                }
                 Section("Board") {
                     LabeledContent("Runs on", value: model.board.hub)
                     LabeledContent("Address", value: model.address)
@@ -160,6 +165,8 @@ struct AppLock<Content: View>: View {
 
     var body: some View {
         content
+            .allowsHitTesting((!lock || open) && phase == .active)
+            .accessibilityHidden((lock && !open) || phase != .active)
             .overlay {
                 if lock && !open {
                     VStack(spacing: OrivSpacing.large) {

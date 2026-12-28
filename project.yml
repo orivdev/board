@@ -106,7 +106,10 @@ targets:
 schemes:
   OrivBoard:
     build: { targets: { OrivBoard: all, OrivBoardTests: [test] } }
-    test: { targets: [OrivBoardTests] }
+    test:
+      targets: [OrivBoardTests]
+      environmentVariables:
+        ORIV_BOARD_HEADLESS_TEST: "1"
   OrivBoardPhone:
     build: { targets: { OrivBoardPhone: all, OrivBoardPhoneTests: [test] } }
     test: { targets: [OrivBoardPhoneTests] }

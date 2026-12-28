@@ -18,11 +18,23 @@ final class BoardModel {
     private(set) var problem: String?
     private(set) var link: (any BoardLink)?
     var notice: String?
+    @ObservationIgnored private var chiefRequests: [String: [Data: String]] = [:]
 
     private static let addressKey = "address"
     private var cache: URL { URL.applicationSupportDirectory.appending(path: "board.json") }
 
     init() {
+        #if os(macOS)
+        if MacLaunch.testing { phase = .ready; return }
+        #endif
+        #if DEBUG && os(macOS)
+        if ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES_CHIEF"] == "1" {
+            board = ChiefPictures.snapshot()
+            Look.share(board.projects.map(\.name))
+            phase = .ready
+            return
+        }
+        #endif
         #if DEBUG
         if let sample = ProcessInfo.processInfo.environment["ORIV_BOARD_SAMPLE"], let data = FileManager.default.contents(atPath: sample), let board = try? JSONDecoder().decode(Snapshot.self, from: data) {
             self.board = board
@@ -33,6 +45,15 @@ final class BoardModel {
         if let data = try? Data(contentsOf: cache), let board = try? JSONDecoder().decode(Snapshot.self, from: data) { self.board = board }
         connect()
     }
+
+    #if DEBUG && os(macOS)
+    init(picture: Snapshot, problem: String? = nil) {
+        board = picture
+        self.problem = problem
+        phase = .ready
+        Look.share(board.projects.map(\.name))
+    }
+    #endif
 
     var address: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }
 
@@ -129,6 +150,7 @@ final class BoardModel {
         UserDefaults.standard.removeObject(forKey: Self.addressKey)
         try? FileManager.default.removeItem(at: cache)
         link = nil
+        chiefRequests.removeAll()
         startRelay()
         board = Snapshot()
         phase = .unpaired
@@ -202,6 +224,74 @@ final class BoardModel {
             return false
         }
     }
+
+    func chiefRead<T: Decodable>(_ type: T.Type, _ path: String, query items: [String: String] = [:]) async throws -> T {
+        guard let link else { throw BoardError(text: "Not connected to the Board") }
+        let path = items.isEmpty ? path : query(path, items)
+        let data = try await link.call("GET", path, body: nil)
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    /// A time-out can leave a mutation in flight. The same form gets its original
+    /// request id if it is retried, independently of an iCloud record's id.
+    func chiefWrite<T: Decodable>(_ type: T.Type, _ path: String, method: String = "POST",
+                                  body: some Encodable, refreshAfter: Bool = true) async throws -> T {
+        guard let link else { throw BoardError(text: "Not connected to the Board") }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let identity = try encoder.encode(body)
+        let route = method + path
+        var payload = try JSONSerialization.jsonObject(with: identity) as? [String: Any] ?? [:]
+        let id = chiefRequests[route]?[identity] ?? UUID().uuidString
+        chiefRequests[route, default: [:]][identity] = id
+        payload["request"] = id
+        let raw: Data
+        do {
+            raw = try await link.call(method, path, body: JSONSerialization.data(withJSONObject: payload))
+        } catch let error as BoardError where error.status != nil {
+            chiefRequests[route]?.removeValue(forKey: identity)
+            throw error
+        }
+        let result = try JSONDecoder().decode(type, from: raw)
+        chiefRequests[route]?.removeValue(forKey: identity)
+        if refreshAfter { await refresh() }
+        return result
+    }
+
+    @discardableResult
+    func chiefAction(_ path: String, _ command: ChiefCommand, refreshAfter: Bool = true) async throws -> ChiefReply {
+        let answer = try await chiefWrite(ChiefReply.self, path, body: command, refreshAfter: refreshAfter)
+        if answer.ok == false {
+            throw BoardError(text: answer.reason.isEmpty ? "The Board could not confirm the change. Check before trying again." : answer.reason)
+        }
+        return answer
+    }
+
+    #if os(macOS)
+    var canChangeClaudeKey: Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES_CHIEF"] == "1" { return true }
+        #endif
+        return (link as? DirectLink)?.relayed == false
+    }
+
+    func changeClaudeKey(_ key: String?) async throws {
+        try await Self.sendClaudeKey(key, through: link)
+    }
+
+    /// Key requests never go through the mutation cache or a protocol-typed relay.
+    static func sendClaudeKey(_ key: String?, through link: (any BoardLink)?) async throws {
+        guard let direct = link as? DirectLink, !direct.relayed else {
+            throw BoardError(text: "Use a direct Mac connection to change the Claude key")
+        }
+        var body = ["request": UUID().uuidString]
+        if let key { body["key"] = key }
+        let raw = try await direct.call(key == nil ? "DELETE" : "PUT", ChiefKeyRoute.path, body: try JSONEncoder().encode(body))
+        if try JSONDecoder().decode(ChiefReply.self, from: raw).ok != true {
+            throw BoardError(text: "The Board could not confirm the key change")
+        }
+    }
+    #endif
 
     func chat(_ target: ChatTarget) async throws -> ChatView {
         guard let link else { throw BoardError(text: "Not connected to the Board") }

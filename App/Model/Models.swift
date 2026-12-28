@@ -2,7 +2,7 @@ import Foundation
 
 // What the Board sends. Times are milliseconds since 1970.
 
-struct Snapshot: Codable, Sendable {
+struct Snapshot: Decodable, Sendable {
     var version = 1
     var at: Double = 0
     var hub = ""
@@ -17,6 +17,19 @@ struct Snapshot: Codable, Sendable {
     var busy: [String] = []
     var failed: [Fact] = []
     var settings = BoardSettings()
+    var chief: ChiefSnapshot?
+
+    init() {}
+
+    init(from decoder: any Decoder) throws {
+        let f = try BoardFields(decoder)
+        version = f.get("version", version); at = f.get("at", at); hub = f.get("hub", hub)
+        problem = f.get("problem", problem); needs = f.get("needs", needs)
+        projects = f.get("projects", projects); updates = f.get("updates", updates); machines = f.get("machines", machines)
+        layer = f.optional("layer"); agents = f.get("agents", agents); library = f.get("library", library)
+        busy = f.get("busy", busy); failed = f.get("failed", failed); settings = f.get("settings", settings)
+        chief = f.optional("chief")
+    }
 }
 
 struct ThreadRef: Codable, Hashable, Sendable {

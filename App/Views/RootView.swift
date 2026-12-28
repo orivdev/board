@@ -3,10 +3,12 @@ import SwiftUI
 
 /// The places in the app.
 enum Spot: Hashable {
-    case today, tasks, chat, projects, library, machines, project(String)
+    case today, chief, chiefSettings, chiefBrain, chiefHistory, tasks, chat, projects, library, machines, project(String)
 
     #if os(macOS)
-    static let main: [Spot] = [.today, .tasks, .chat, .projects, .library, .machines]
+    static func main(hasChief: Bool) -> [Spot] {
+        [.today] + (hasChief ? [.chief] : []) + [.tasks, .chat, .projects, .library, .machines]
+    }
     #else
     /// A phone has room for five tabs. The library opens from Projects, where it's used.
     static let main: [Spot] = [.today, .tasks, .chat, .projects, .machines]
@@ -15,6 +17,10 @@ enum Spot: Hashable {
     var title: String {
         switch self {
         case .today: "Today"
+        case .chief: "Chief of staff"
+        case .chiefSettings: "Chief settings"
+        case .chiefBrain: "What it knows"
+        case .chiefHistory: "Learn from history"
         case .tasks: "Tasks"
         case .chat: "Chat"
         case .projects, .project: "Projects"
@@ -26,6 +32,7 @@ enum Spot: Hashable {
     var symbol: String {
         switch self {
         case .today: "sun.max"
+        case .chief, .chiefSettings, .chiefBrain, .chiefHistory: "list.bullet.rectangle"
         case .tasks: "checklist"
         case .chat: "bubble.left.and.text.bubble.right"
         case .projects, .project: "square.stack"
@@ -72,7 +79,7 @@ struct RootView: View {
         NavigationSplitView {
             List(selection: $spot) {
                 Section {
-                    ForEach(Spot.main, id: \.self) { item in
+                    ForEach(Spot.main(hasChief: model.board.chief != nil), id: \.self) { item in
                         Label(item.title, systemImage: item.symbol).badge(item == .today ? model.board.needs.count : 0).tag(item)
                     }
                 }
@@ -100,6 +107,9 @@ struct RootView: View {
             .id(spot)
         }
         .focusedSceneValue(\.place, $spot)
+        .onChange(of: model.board.chief != nil) { _, supported in
+            if !supported, spot == .chief { spot = .today }
+        }
         #else
         TabView(selection: Binding { spot ?? .today } set: { spot = $0 }) {
             ForEach(Spot.main, id: \.self) { item in
@@ -124,6 +134,15 @@ struct RootView: View {
     @ViewBuilder private func root(_ spot: Spot) -> some View {
         switch spot {
         case .today: TodayView()
+        case .chief: ChiefView()
+        case .chiefSettings: ChiefSettingsView()
+        case .chiefBrain: ChiefBrainView()
+        case .chiefHistory:
+            #if os(macOS)
+            ChiefHistoryView()
+            #else
+            EmptyView()
+            #endif
         case .tasks: TasksView()
         case .chat: ChatScreen(target: .board("main"), title: "All projects").id("main")
         case .projects: ProjectsView()

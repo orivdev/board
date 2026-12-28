@@ -97,6 +97,7 @@ fn handle(hub: &Arc<Hub>, mut request: Request) {
     let header = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_owned());
     // Browsers send Origin; the apps never do. This keeps web pages out.
     let from_page = header("Origin").is_some();
+    let via_relay = header("X-Oriv-Relay").is_some();
     let key = header("Authorization").and_then(|v| v.strip_prefix("Bearer ").map(fingerprint));
     let known = key.is_some_and(|k| store::load::<Devices>("devices.json").values().any(|d| same(d, &k)));
     let mut body = Vec::new();
@@ -108,6 +109,8 @@ fn handle(hub: &Arc<Hub>, mut request: Request) {
         (413, json!({ "error": "Too large" }))
     } else if !known && path != "/v1/pair" {
         (401, json!({ "error": "This device is not paired" }))
+    } else if path == "/v1/chief/key" && via_relay {
+        (403, json!({ "error": "Use a direct Mac connection to change the Claude key" }))
     } else {
         hub.look();
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);

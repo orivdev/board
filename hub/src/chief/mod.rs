@@ -175,6 +175,7 @@ struct State {
     events: Vec<Event>,
     runs: Vec<Run>,
     monthly: BTreeMap<String, u64>,
+    monthly_runs: BTreeMap<String, usize>,
     last_run: u64,
     rest_until: u64,
     last_picture: String,
@@ -226,6 +227,7 @@ impl State {
             if !keep {
                 let total = self.monthly.entry(month(&r.day).to_owned()).or_default();
                 *total = total.saturating_add(r.cost);
+                if r.batch.is_empty() { *self.monthly_runs.entry(month(&r.day).to_owned()).or_default() += 1; }
             }
             keep
         });
@@ -328,6 +330,8 @@ impl Chief {
         let current_month = month(&day);
         let month_cost = state.runs.iter().filter(|r| month(&r.day) == current_month)
             .fold(state.monthly.get(current_month).copied().unwrap_or_default(), |cost, r| cost.saturating_add(r.cost));
+        let month_runs = state.monthly_runs.get(current_month).copied().unwrap_or_default()
+            + state.runs.iter().filter(|r| r.batch.is_empty() && month(&r.day) == current_month).count();
         let busy = state.runs.iter().any(|r| !r.finished) || state.learning.as_ref().is_some_and(|r| r.status == "running" && state.learning_job.is_some());
         let paying = key::read(&self.home);
         let status = if busy { "working" } else if !settings.on { "off" }
@@ -343,8 +347,9 @@ impl Chief {
             "suggestions": state.suggestions, "notesToCheck": state.notes, "findingsCount": state.findings.len(),
             "sites": sites, "runsToday": runs, "dollarsToday": dollars(cost), "dailyRuns": settings.daily_runs,
             "dailyDollars": settings.daily_dollars, "runDollars": settings.run_dollars,
-            "dollarsThisMonth": dollars(month_cost), "whoPays": if matches!(paying, Ok(Some(_))) { "key" } else { "plan" },
+            "dollarsThisMonth": dollars(month_cost), "runsThisMonth": month_runs, "whoPays": if matches!(paying, Ok(Some(_))) { "key" } else { "plan" },
             "lastProblem": paying.err().as_deref().unwrap_or(&state.last_problem), "nextWake": watch::next_wake(&settings, &state, now),
+            "nextBrief": watch::next_brief(&settings, &state, now),
             "learning": state.learning, "learningQueued": state.learning_job.as_ref().map(|job| &job.id),
             "lastAsk": state.recent_asks.first().unwrap_or(&state.last_ask), "recentAsks": state.recent_asks,
         }))

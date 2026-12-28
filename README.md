@@ -16,7 +16,7 @@ Agents work on many projects, on several machines, all day. Oriv Board shows wha
 - **One chat for everything, and one for each project.** Your message goes to an agent in [T3 Code](https://t3.codes), which passes work on to the right session. A chat stays in one thread. It never opens extra ones without asking you.
 - **Projects:** found by themselves from T3 Code on every linked machine, with pull request checks, tech stack, a short summary and the design system read from the code.
 - **Library:** your usual tech stacks, designs and working agreements. New projects start from them, saved in files that Claude Code, Codex and Antigravity read.
-- **Chief of staff:** an optional hub feature that watches for changes, prepares a daily brief and queues suggestions for you to approve. The hub API and local commands are available in this version.
+- **Chief of staff:** an optional hub feature that watches for changes, prepares a daily brief and queues suggestions for you to approve. Open it from the Mac sidebar or from Today on iPhone.
 - **Machines:** processor, memory, storage, and the heavy jobs running or waiting in [Oriv Layer](https://github.com/orivdev/layer), by project.
 
 ## Status
@@ -62,13 +62,13 @@ oriv-board pair                      # a one-time code for the first device
 ## Good to know
 
 - Chats and summaries use your own Claude, Codex or Antigravity allowance. Summaries and tasks are written when you ask, unless you switch on "Keep summaries up to date". One reads about 10,000 tokens on the smallest model, only when a project has news, and at most 80 times a day.
-- The Chief is off by default. It uses Claude Code for briefs, site reviews and optional history learning. You approve any suggested message, task or brain note. See [how the Chief works](docs/ARCHITECTURE.md#chief-of-staff).
+- The Chief is off by default. It uses Claude Code for briefs, site reviews and optional history learning. You approve any suggested message, task or brain note. Use the Mac app to choose local history or to change the Claude key over a direct Board connection. See [how the Chief works](docs/ARCHITECTURE.md#chief-of-staff).
 - The collectors read without AI and slow down while no app is open. See [how it keeps track](docs/ARCHITECTURE.md#keeping-track).
 - A connected device can start work on your machines. The iPhone app asks for Face ID, and you can remove a lost device in Settings.
 - T3 Code's approval lasts 30 days. The Board reminds you before it ends.
 
 ## Contribute
 
-`scripts/check.sh` builds both apps and runs the Mac tests. `cargo test` and `cargo clippy` in `hub` check the Board.
+`scripts/check.sh` builds both apps and runs the Mac tests in a background-only host. To draw the Chief debug pictures from that build, run its executable with `ORIV_BOARD_PICTURES=chief` and `ORIV_BOARD_PICTURES_CHIEF=1`. The renderer prints its temporary output folder. `cargo test` and `cargo clippy` in `hub` check the Board.
 
 Free and open source under the [MIT license](LICENSE).

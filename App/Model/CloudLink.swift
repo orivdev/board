@@ -38,6 +38,7 @@ struct CloudLink: BoardLink {
     var key: String
 
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        try ChiefKeyRoute.allowRelay(path)
         let database = try await Cloud.ready()
         let id = UUID().uuidString
         let request = CKRecord(recordType: Cloud.request, recordID: CKRecord.ID(recordName: "request-\(id)", zoneID: Cloud.zone.zoneID))
@@ -60,7 +61,7 @@ struct CloudLink: BoardLink {
             Task { try? await database.deleteRecord(withID: answer) }
             let status = record.encryptedValues["status"] as Int? ?? 0
             let data = try Cloud.unpack(record.encryptedValues["body"] as Data? ?? Data())
-            guard status == 200 else { throw BoardError(text: String(data: data, encoding: .utf8) ?? "The Board had a problem", unpaired: status == 401) }
+            guard status == 200 else { throw BoardError(text: String(data: data, encoding: .utf8) ?? "The Board had a problem", unpaired: status == 401, status: status) }
             return data
         }
         _ = try? await database.deleteRecord(withID: request.recordID)
@@ -156,8 +157,9 @@ actor CloudRelay {
         var status = 200, data = Data()
         do {
             guard let method = values["method"] as String?, let path = values["path"] as String?, path.hasPrefix("/v1/") else { throw BoardError(text: "The request could not be read") }
+            try ChiefKeyRoute.allowRelay(path)
             let body = try Cloud.unpack(values["body"] as Data? ?? Data())
-            data = try await DirectLink(address: address, key: values["key"] as String? ?? "").call(method, path, body: body.isEmpty ? nil : body)
+            data = try await DirectLink(address: address, key: values["key"] as String? ?? "", relayed: true).call(method, path, body: body.isEmpty ? nil : body)
         } catch {
             status = (error as? BoardError)?.unpaired == true ? 401 : 400
             data = Data(error.localizedDescription.utf8)

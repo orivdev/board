@@ -1,6 +1,53 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+
+enum MacLaunch {
+    static let testing = ProcessInfo.processInfo.environment["ORIV_BOARD_HEADLESS_TEST"] == "1"
+        || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
+
+    @MainActor static func prohibitActivation() {
+        guard Bundle.main.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool == true else {
+            FileHandle.standardError.write(Data("Use a background-only build for pictures or hosted tests.\n".utf8))
+            exit(1)
+        }
+        let app = NSApplication.shared
+        if app.activationPolicy() != .prohibited { _ = app.setActivationPolicy(.prohibited) }
+        guard app.activationPolicy() == .prohibited else {
+            FileHandle.standardError.write(Data("Could not start Oriv Board in background mode.\n".utf8))
+            exit(1)
+        }
+    }
+}
+#endif
 
 @main
+@MainActor enum BoardEntry {
+    static func main() {
+        #if os(macOS)
+        #if DEBUG
+        if !MacLaunch.testing, let name = ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES"] {
+            MacLaunch.prohibitActivation()
+            Task {
+                await DebugPictures.run(BoardModel(), name: name)
+                exit(0)
+            }
+            NSApplication.shared.run()
+            return
+        }
+        #endif
+        if MacLaunch.testing {
+            MacLaunch.prohibitActivation()
+            // The hosted test bundle needs the event loop, but no SwiftUI scene.
+            NSApplication.shared.run()
+            return
+        }
+        #endif
+        OrivBoardApp.main()
+    }
+}
+
 struct OrivBoardApp: App {
     @State private var model = BoardModel()
     #if os(macOS)
@@ -11,12 +58,9 @@ struct OrivBoardApp: App {
         #if os(macOS)
         Window("Oriv Board", id: "board") {
             RootView().environment(model).frame(minWidth: 760, minHeight: 520).onAppear { delegate.model = model }
-                #if DEBUG
-                .task { await DebugPictures.run(model) }
-                #endif
         }
         .defaultSize(width: 1120, height: 780)
-        .commands { BoardCommands() }
+        .commands { BoardCommands(model: model) }
         #else
         WindowGroup { AppLock { RootView() }.environment(model) }
         #endif
@@ -29,7 +73,7 @@ struct OrivBoardApp: App {
     var model: BoardModel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if Cloud.container != nil { NSApplication.shared.registerForRemoteNotifications() }
+        if !MacLaunch.testing, Cloud.container != nil { NSApplication.shared.registerForRemoteNotifications() }
     }
 
     func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {
@@ -40,11 +84,12 @@ struct OrivBoardApp: App {
 }
 
 struct BoardCommands: Commands {
+    var model: BoardModel
     @FocusedBinding(\.place) private var place
 
     var body: some Commands {
         CommandGroup(after: .sidebar) {
-            ForEach(Array(Spot.main.enumerated()), id: \.element) { index, item in
+            ForEach(Array(Spot.main(hasChief: model.board.chief != nil).enumerated()), id: \.element) { index, item in
                 Button(item.title) { place = item }.keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
             }
             Divider()

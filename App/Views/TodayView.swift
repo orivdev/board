@@ -8,6 +8,7 @@ struct TodayView: View {
 
     private var heading: String {
         let asks = model.board.needs.count
+        if asks == 0, let chief = model.board.chief, chief.on, chief.waiting > 0 { return "Nothing urgent" }
         let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
         return asks == 0 ? "Nothing needs you" : "\(asks < words.count ? words[asks] : "\(asks)") \(asks == 1 ? "thing needs" : "things need") you"
     }
@@ -23,6 +24,7 @@ struct TodayView: View {
         let most = columns == 0 ? 2 : 3
         Screen(title: heading, lede: [(working.count, "working"), (waiting.count, "waiting"), (idle.count, "idle")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")) {
             ProblemBar()
+            if let chief = board.chief { ChiefTodayCard(chief: chief) }
             Columns {
                 if !board.needs.isEmpty {
                     SectionBox("Needs you") {
