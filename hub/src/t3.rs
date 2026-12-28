@@ -15,13 +15,24 @@ pub enum Error {
     /// T3 Code no longer accepts our access; the user has to approve it again.
     NotConnected,
     Other(String),
+    Refused(String),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotConnected => write!(f, "T3 Code needs to be connected again"),
-            Self::Other(text) => write!(f, "{text}"),
+            Self::Other(text) | Self::Refused(text) => write!(f, "{text}"),
+        }
+    }
+}
+
+impl Error {
+    pub fn refused_delivery(&self) -> bool {
+        match self {
+            Self::NotConnected | Self::Refused(_) => true,
+            Self::Other(text) => text.strip_prefix("HTTP ").and_then(|s| s.split_once(' '))
+                .and_then(|(n, _)| n.parse::<u16>().ok()).is_some_and(|n| (400..500).contains(&n) && n != 408),
         }
     }
 }
@@ -157,7 +168,7 @@ fn read_result(tool: &str, reply: &Value) -> Result<Value, Error> {
         // Some errors are JSON with a sentence for people inside.
         let inner: Value = serde_json::from_str(text).unwrap_or_default();
         let said = inner["message"].as_str().unwrap_or(text);
-        return Err(Error::Other(format!("{tool}: {}", said.chars().take(300).collect::<String>())));
+        return Err(Error::Refused(format!("{tool}: {}", said.chars().take(300).collect::<String>())));
     }
     match result.get("structuredContent") {
         Some(value) if value.is_object() => Ok(value.clone()),
@@ -170,6 +181,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn network_and_server_failures_are_not_definite_refusals() {
+        for text in ["T3 Code did not answer", "HTTP 408 from T3 Code", "HTTP 503 from T3 Code", "answer: unexpected reply"] {
+            assert!(!Error::Other(text.into()).refused_delivery());
+        }
+        assert!(Error::Other("HTTP 404 from T3 Code".into()).refused_delivery());
+        assert!(Error::Refused("The question is closed".into()).refused_delivery());
+    }
+
+    #[test]
     fn reads_plain_and_streamed_replies() {
         let plain = r#"{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"a":1},"content":[]}}"#;
         assert_eq!(read_result("t", &parse_reply(plain)).unwrap()["a"], 1);
@@ -180,9 +200,9 @@ mod tests {
     #[test]
     fn tool_errors_are_errors() {
         let reply = json!({ "result": { "isError": true, "content": [{ "text": "no such thread" }] } });
-        assert_eq!(read_result("t", &reply), Err(Error::Other("t: no such thread".into())));
+        assert_eq!(read_result("t", &reply), Err(Error::Refused("t: no such thread".into())));
         let reply = json!({ "result": { "isError": true, "content": [{ "text": "{\"code\":\"x\",\"message\":\"Give it a title.\"}" }] } });
-        assert_eq!(read_result("t", &reply), Err(Error::Other("t: Give it a title.".into())));
+        assert_eq!(read_result("t", &reply), Err(Error::Refused("t: Give it a title.".into())));
         assert!(read_result("t", &Value::Null).is_err());
     }
 }

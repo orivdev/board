@@ -87,6 +87,7 @@ struct Saved {
     summary_costs: BTreeMap<String, f64>,
     /// Requests already carried out, so a repeated one is not done twice.
     requests: BTreeMap<String, u64>,
+    answer_receipts: BTreeMap<String, bool>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -376,10 +377,6 @@ impl Hub {
         };
         let mut found = HashMap::new();
         for at in asking {
-            if let Some(known) = self.live.lock().unwrap().questions.get(&at) {
-                found.insert(at, known.clone());
-                continue;
-            }
             let ask = |action: &str, request: Option<&str>| {
                 let mut arguments = json!({ "action": action, "threadId": at.thread });
                 if let Some(request) = request { arguments["requestId"] = request.into(); }
@@ -387,6 +384,10 @@ impl Hub {
             };
             let list = ask("list", None);
             let Some(request) = find_key(&list, "requestId").and_then(Value::as_str) else { continue };
+            if let Some(known) = self.live.lock().unwrap().questions.get(&at).filter(|(id, _)| id == request) {
+                found.insert(at, known.clone());
+                continue;
+            }
             let detail = ask("read", Some(request));
             let questions = find_key(&detail, "questions").and_then(Value::as_array).cloned().unwrap_or_default();
             found.insert(at.clone(), (request.to_owned(), questions));
@@ -520,7 +521,8 @@ impl Hub {
                 let project = index.map(|i| projects[i].id.clone()).unwrap_or_default();
                 let updated = millis(&t["updatedAt"]);
                 let state = session_state(t);
-                if let Some((request, questions)) = live.questions.get(&at) {
+                if let Some((request, questions)) = live.questions.get(&at)
+                    && saved.answer_receipts.get(&answer_key(&at, request)) != Some(&true) {
                     needs.push(Need { id: request.clone(), kind: "question".into(), title: text(&t["title"]), detail: "Waiting for your answer".into(), project: project.clone(), thread: Some(at.clone()), questions: questions.clone(), request: request.clone() });
                 } else if state == "failed" && updated + DAY > now_ms() && t["settled"] != true {
                     needs.push(Need { id: format!("failed:{}:{updated}", at.thread), kind: "failed".into(), title: text(&t["title"]), detail: "Stopped because of an error".into(), project: project.clone(), thread: Some(at.clone()), ..Default::default() });
@@ -732,10 +734,46 @@ impl Hub {
         Ok(find_key(&opened, "threadId").and_then(Value::as_str).ok_or("T3 Code did not open a thread")?.to_owned())
     }
 
-    pub fn answer(&self, at: &ThreadRef, request: &str, answers: &Value) -> Result<(), String> {
-        self.call(&at.environment, "t3_pending_request", json!({ "action": "respond", "threadId": at.thread, "requestId": request, "answers": answers }))?;
-        self.live.lock().unwrap().questions.remove(at);
-        Ok(())
+    pub fn answer(&self, at: &ThreadRef, request: &str, answers: &Value) -> Result<(), chief::Delivery> {
+        use chief::Delivery::{NotSent, Uncertain};
+        if at.thread.is_empty() || request.is_empty() || !answers.is_object() {
+            return Err(NotSent("The question and its answers are required".into()));
+        }
+        let key = answer_key(at, request);
+        {
+            let live = self.live.lock().unwrap();
+            let mut saved = self.saved.lock().unwrap();
+            match saved.answer_receipts.get(&key) {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(Uncertain),
+                None => {}
+            }
+            if !live.questions.get(at).is_some_and(|(id, _)| id == request) {
+                return Err(NotSent("This question changed. Nothing was sent.".into()));
+            }
+            saved.answer_receipts.insert(key.clone(), false);
+            store::save("board.json", &*saved).map_err(|_| Uncertain)?;
+        }
+        let mut args = json!({ "action": "respond", "threadId": at.thread, "requestId": request, "answers": answers });
+        if !at.environment.is_empty() { args["environmentId"] = at.environment.clone().into(); }
+        let result = self.t3.call_once("t3_pending_request", args);
+        let mut saved = self.saved.lock().unwrap();
+        match result {
+            Ok(_) => {
+                saved.answer_receipts.insert(key, true);
+                let _ = store::save("board.json", &*saved);
+                drop(saved);
+                let mut live = self.live.lock().unwrap();
+                if live.questions.get(at).is_some_and(|(id, _)| id == request) { live.questions.remove(at); }
+                Ok(())
+            }
+            Err(e) if e.refused_delivery() => {
+                saved.answer_receipts.remove(&key);
+                let _ = store::save("board.json", &*saved);
+                Err(NotSent(e.to_string()))
+            }
+            Err(_) => Err(Uncertain),
+        }
     }
 
     fn project(&self, id: &str) -> Result<Project, String> {
@@ -1017,6 +1055,10 @@ fn group_projects(live: &Live, moved: &BTreeMap<String, String>) -> Vec<Project>
 }
 
 /// Looks for a key anywhere in an answer, so small changes in T3 Code don't break the Board.
+fn answer_key(at: &ThreadRef, request: &str) -> String {
+    format!("{:x}", Sha256::digest(json!([at.environment, at.thread, request]).to_string()))
+}
+
 fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) => map.get(key).filter(|v| !v.is_null()).or_else(|| map.values().find_map(|v| find_key(v, key))),
