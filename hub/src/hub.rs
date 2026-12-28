@@ -84,6 +84,7 @@ struct Saved {
     moved: BTreeMap<String, String>,
     /// How much the summaries used today.
     used: Used,
+    summary_costs: BTreeMap<String, f64>,
     /// Requests already carried out, so a repeated one is not done twice.
     requests: BTreeMap<String, u64>,
 }
@@ -97,6 +98,18 @@ struct Used {
 }
 
 impl Saved {
+    fn summary_cost(&self, day: &str) -> (f64, f64) {
+        let month = &day[..7];
+        let total = self.summary_costs.iter().filter(|(day, _)| day.starts_with(month)).map(|(_, cost)| cost).sum();
+        (self.summary_costs.get(day).copied().unwrap_or_default(), total)
+    }
+
+    fn count_summary_cost(&mut self, day: &str, cost: f64) {
+        *self.summary_costs.entry(day.into()).or_default() += cost;
+        let oldest = self.summary_costs.last_key_value().map(|(last, _)| last[..7].to_owned()).unwrap_or_default();
+        self.summary_costs.retain(|date, _| date.as_str() >= oldest.as_str());
+    }
+
     fn used_today(&mut self) -> &mut Used {
         if self.used.day != start_of_today() { self.used = Used { day: start_of_today(), ..Default::default() }; }
         &mut self.used
@@ -153,7 +166,7 @@ impl Hub {
     /// The first number is the pause while an app is open, the second while nobody is looking.
     /// Collection stays separate from the Chief worker so a slow model cannot stop it.
     pub fn start(self: &Arc<Self>) {
-        self.chief.seed_role();
+        if !self.chief.is_on() { let _ = self.chief.remove_picture_if_off(); }
         self.every(6, 60, Self::read_layer);
         self.every(15, 60, |hub| {
             if hub.live.lock().unwrap().environments.is_empty() { hub.read_places(); }
@@ -172,7 +185,7 @@ impl Hub {
         self.every(20, 60, |hub| {
             if hub.live.lock().unwrap().at > 0 { hub.refresh_summaries(); }
         });
-        self.every(60, 60, |hub| { let _ = hub.chief.observe(&hub.chief_picture()); });
+        self.every(60, 60, |hub| { if hub.chief.is_on() { let _ = hub.chief.observe(&hub.chief_picture()); } });
         self.every(60, 60, |hub| { let _ = hub.chief.probe(); });
         self.every(10, 10, |hub| {
             if let Err(problem) = hub.chief.work() { hub.chief.report_problem(&problem); }
@@ -244,8 +257,10 @@ impl Hub {
     }
 
     fn read_threads(&self) {
+        let places = self.places();
+        if places.is_empty() { return; }
         let mut problem = String::new();
-        for (index, (id, name)) in self.places().into_iter().enumerate() {
+        for (index, (id, name)) in places.into_iter().enumerate() {
             match self.call(&id, "t3_thread_list", json!({ "allProjects": true, "limit": 100 })) {
                 Ok(list) => {
                     let threads = list["threads"].as_array().cloned().unwrap_or_default();
@@ -477,6 +492,7 @@ impl Hub {
         let live = self.live.lock().unwrap();
         let mut saved = self.saved.lock().unwrap();
         let used = saved.used_today().clone();
+        let (summary_dollars_today, summary_dollars_this_month) = saved.summary_cost(&jiff::Zoned::now().date().to_string());
         let config = self.config.read().unwrap();
         let chats: HashSet<&ThreadRef> = saved.chats.values().map(|c| &c.at).collect();
         let mut projects = group_projects(&live, &saved.moved);
@@ -579,7 +595,7 @@ impl Hub {
             problem: live.problem.clone(), needs, projects, updates, machines,
             layer: live.layer.clone(), agents: live.agents.clone(), library: library(),
             busy: live.busy.clone(), failed: live.failed.clone(),
-            settings: Settings { chat_agent: Some(config.chat_agent.clone()), summary_agent: config.summary_agent.clone(), auto_summaries: config.auto_summaries, summaries_today: used.summaries, summary_limit: config.summary_limit, tokens_today: used.tokens },
+            settings: Settings { chat_agent: Some(config.chat_agent.clone()), summary_agent: config.summary_agent.clone(), auto_summaries: config.auto_summaries, summaries_today: used.summaries, summary_limit: config.summary_limit, tokens_today: used.tokens, summary_dollars_today, summary_dollars_this_month },
         }
     }
 
@@ -776,7 +792,10 @@ impl Hub {
             for t in &known {
                 material.push_str(&format!("- id {} | {} | {}{}\n", t.id, t.state, t.title, if t.mine { " (added by the owner, keep the wording)" } else { "" }));
             }
-            let (mut reading, tokens) = agents::summarise(&agent, &project.name, &material)?;
+            let (mut reading, tokens) = agents::summarise(&agent, &project.name, &material, |cost| {
+                let day = jiff::Zoned::now().date().to_string();
+                hub.keep(|saved| saved.count_summary_cost(&day, cost));
+            })?;
             for task in &mut reading.tasks { task.thread = task.n.checked_sub(1).and_then(|n| threads.get(n)).cloned(); }
             let sessions = reading.sessions.into_iter().filter_map(|s| Some((threads.get(s.n.checked_sub(1)?)?.thread.clone(), s.about))).collect();
             let summary = Summary { at: now_ms(), agent: agent.clone(), line: reading.line, status: reading.status, goal: reading.goal, sessions, seen };
@@ -1115,6 +1134,19 @@ How to work:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_summary_cost_is_counted_by_day_and_month() {
+        let mut saved = Saved::default();
+        saved.count_summary_cost("2026-02-14", 0.125);
+        saved.count_summary_cost("2026-02-16", 0.50);
+        saved.count_summary_cost("2026-02-16", 0.25);
+        assert_eq!(saved.summary_cost("2026-02-16"), (0.75, 0.875));
+        let mut saved: Saved = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+        saved.count_summary_cost("2026-03-01", 0.25);
+        assert_eq!(saved.summary_cost("2026-03-01"), (0.25, 0.25));
+        assert_eq!(saved.summary_costs.len(), 1);
+    }
 
     #[test]
     fn first_words_reads_like_a_sentence() {

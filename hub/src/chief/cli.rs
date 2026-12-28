@@ -1,6 +1,6 @@
 //! Local owner commands. They share the same ledger and locks as paired-device requests.
 
-use super::{Chief, PICTURE, agents, brain, key, learn, store};
+use super::{Chief, PICTURE, agents, key, learn, store};
 use jiff::Zoned;
 use serde_json::Value;
 use std::{io::{self, IsTerminal, Write}, process::{Command, Stdio}};
@@ -16,11 +16,12 @@ pub fn run(command: &str) -> Result<(), String> {
             Ok(())
         }
         "brief" => {
+            if !chief.settings()?.on { return Err("Switch on the Chief first".into()); }
             let lock = chief.locked_run()?;
             let now = Zoned::now();
             chief.recover(&now)?;
-            let picture = store::read_in(&home, PICTURE)?;
-            brain::read_role(&home)?;
+            let picture: super::Picture = store::read_in(&home, PICTURE)?;
+            if picture.at != 0 { eprintln!("The Board picture is {} old.", super::watch::age(super::millis(&now), picture.at)); }
             let result = chief.wake(&picture, &Zoned::now, true, &|home, call| agents::chief_guarded(home, call, &lock))?;
             let written = result.ok_or("No new brief. Check for a recent Board picture, quiet hours, a failed run or today's existing brief.")?;
             println!("{}", serde_json::to_string_pretty(&written).map_err(|_| "Could not print the brief")?);
@@ -65,6 +66,7 @@ impl Drop for TerminalMode {
 }
 
 fn learn(chief: &Chief) -> Result<(), String> {
+    if !chief.settings()?.on { return Err("Switch on the Chief first".into()); }
     let scan = learn::scan()?;
     let groups = scan["folders"].as_array().ok_or("No history was found")?;
     let groups: Vec<_> = groups.iter().filter(|g| g["messages"].as_u64().unwrap_or_default() > 0).collect();
@@ -98,7 +100,7 @@ fn learn(chief: &Chief) -> Result<(), String> {
         return Err("Learning can start after the wait from a failed run".into());
     }
     let picture = store::read_in(&chief.home, PICTURE)?;
-    let job = chief.change(|state| plan.start(state))?;
+    let job = chief.change_when_on(|state| plan.start(state))?.ok_or("Switch on the Chief first")?;
     learn::run(chief, &picture, job, &|home, call| agents::chief_guarded(home, call, &lock))?;
     let report: Value = chief.view()["learning"].clone();
     println!("{}", serde_json::to_string_pretty(&report).map_err(|_| "Could not print the learning report")?);

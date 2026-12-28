@@ -36,6 +36,8 @@ pub struct Settings {
     pub summaries_today: u32,
     pub summary_limit: u32,
     pub tokens_today: u64,
+    pub summary_dollars_today: f64,
+    pub summary_dollars_this_month: f64,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]

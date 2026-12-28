@@ -52,6 +52,12 @@ pub(super) struct Entry {
     pub repeats: u32,
 }
 
+impl Entry {
+    pub(super) fn revision(&self) -> String {
+        super::revision(&[&self.scope, &self.kind, &self.text, &self.from, &self.at, &self.until, &self.repeats.to_string()])
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Diary {
     pub id: String,
@@ -226,20 +232,27 @@ pub(super) fn valid_entry(text: &str, kind: &str, until: &str) -> bool {
 impl Chief {
     pub(super) fn write_diary(&self) -> Result<(), String> {
         if self.state()?.diary.is_empty() { return Ok(()); }
-        self.change(|state| {
-            for diary in &state.diary {
-                let dir = self.home.join("brain/diary");
-                let file = format!("{}.md", diary.day.parse::<jiff::civil::Date>().map_err(|_| "Invalid diary date")?);
-                let before = read(&dir, &file)?;
-                if bullets(&before, "").iter().any(|b| b.entry.id == diary.id) { continue; }
-                let mut after = before.clone();
-                append(&mut after, &Entry { id: diary.id.clone(), text: diary.text.clone(),
-                    from: "your decision in the Board".into(), at: diary.day.clone(), kind: "decision".into(), ..Entry::default() });
-                write(&dir, &file, &before, &after)?;
-            }
-            state.diary.clear();
-            Ok(())
-        })
+        self.change(|state| self.save_diary(state))
+    }
+
+    pub(super) fn flush_diary_if_on(&self) -> Result<(), String> {
+        if self.is_on() && !self.state()?.diary.is_empty() { self.change_when_on(|state| self.save_diary(state))?; }
+        Ok(())
+    }
+
+    fn save_diary(&self, state: &mut super::State) -> Result<(), String> {
+        for diary in &state.diary {
+            let dir = self.home.join("brain/diary");
+            let file = format!("{}.md", diary.day.parse::<jiff::civil::Date>().map_err(|_| "Invalid diary date")?);
+            let before = read(&dir, &file)?;
+            if bullets(&before, "").iter().any(|b| b.entry.id == diary.id) { continue; }
+            let mut after = before.clone();
+            append(&mut after, &Entry { id: diary.id.clone(), text: diary.text.clone(),
+                from: "your decision in the Board".into(), at: diary.day.clone(), kind: "decision".into(), ..Entry::default() });
+            write(&dir, &file, &before, &after)?;
+        }
+        state.diary.clear();
+        Ok(())
     }
 }
 

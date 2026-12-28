@@ -1,11 +1,13 @@
 //! Prepares disjoint web and private requests, then checks every item against its evidence.
 
-use super::{Chief, Event, MINUTE, Picture, Runner, Site, State, agents, brain, dollars, learn, limited, micros, millis, sites, watch};
+use super::{Chief, Event, MINUTE, PICTURE, Picture, Runner, Site, State, agents, brain, dollars, learn, limited, micros, millis, sites, watch};
 use crate::{model::ThreadRef, random_hex};
 use jiff::Zoned;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+
+const THINK_PASSED: &str = "There is no new work to review";
 
 const PRIVATE_SCHEMA: &str = r##"{
 "type":"object","additionalProperties":false,
@@ -55,6 +57,8 @@ pub(super) struct Brief {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Suggestion {
     pub id: String,
+    #[serde(default)]
+    pub created_at: u64,
     pub project: String,
     pub kind: String,
     pub title: String,
@@ -74,6 +78,8 @@ pub(super) struct Suggestion {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Note {
     pub id: String,
+    #[serde(default)]
+    pub created_at: u64,
     pub scope: String,
     pub kind: String,
     pub text: String,
@@ -90,14 +96,25 @@ pub(super) struct Note {
     evidence: Vec<Evidence>,
 }
 
+impl Suggestion {
+    pub(super) fn revision(&self) -> String {
+        let (environment, thread) = self.session.as_ref().map_or(("", ""), |at| (at.environment.as_str(), at.thread.as_str()));
+        super::revision(&[&self.project, &self.kind, &self.title, &self.text, &self.reason, environment, thread])
+    }
+}
+
 impl Note {
+    pub(super) fn revision(&self) -> String {
+        super::revision(&[&self.scope, &self.kind, &self.text, &self.from, &self.until, self.repeats_entry.as_deref().unwrap_or_default()])
+    }
+
     pub(super) fn learned(scope: String, kind: String, text: String, evidence: Vec<(usize, String, String, String)>) -> Self {
         let provenance: BTreeSet<_> = evidence.iter().map(|(_, from, _, _)| from.as_str()).collect();
         let from = format!("history: {}", provenance.into_iter().collect::<Vec<_>>().join(", "));
         let evidence_keys = evidence.iter().map(|(_, _, _, key)| key.clone()).collect();
         let evidence: Vec<_> = evidence.into_iter().map(|(n, _, text, _)| Evidence { id: format!("[m{n}]"), text }).collect();
         let sources = evidence.iter().map(|e| e.id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        Self { id: random_hex(12), scope, kind, text, from, until: String::new(), repeats_entry: None, evidence_keys, sources, evidence }
+        Self { id: random_hex(12), created_at: crate::now_ms(), scope, kind, text, from, until: String::new(), repeats_entry: None, evidence_keys, sources, evidence }
     }
 }
 
@@ -293,6 +310,11 @@ impl Material {
     }
 }
 
+pub(super) fn valid_question(text: &str) -> bool {
+    !text.trim().is_empty() && !text.chars().any(char::is_control) && text.chars().count() <= 1_500
+        && serde_json::to_string(text).is_ok_and(|encoded| encoded.len() <= 3_200)
+}
+
 fn output_text(s: &str, limit: usize) -> Option<String> {
     let s = s.trim();
     (!s.is_empty() && s.chars().count() <= limit && !learn::has_secret(s)
@@ -310,13 +332,24 @@ fn words(text: &str) -> BTreeSet<String> {
 }
 
 pub(super) fn similar(a: &str, b: &str) -> bool {
+    if !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim()) { return true; }
     let a = words(a);
     let b = words(b);
     let common = a.intersection(&b).count();
     !a.is_empty() && (a == b || (common >= 2 && 5 * common >= 3 * a.union(&b).count()))
 }
 
-fn suggestion(material: &Material, picture: &Picture, idea: Idea) -> Option<Suggestion> {
+pub(super) fn suppress(filters: &mut BTreeMap<String, Vec<String>>, scope: &str, text: &str) {
+    let stored = filters.entry(scope.to_owned()).or_default();
+    let canonical = |text: &str| {
+        let compact = words(text).into_iter().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() { text.trim().to_lowercase() } else { compact }
+    };
+    let new = canonical(text);
+    if !new.is_empty() && !stored.iter().any(|old| canonical(old) == new) { stored.push(new); }
+}
+
+fn suggestion(material: &Material, picture: &Picture, idea: Idea, at: u64) -> Option<Suggestion> {
     picture.project(&idea.project)?;
     let title = output_text(&idea.title, 120)?;
     let reason = output_text(&idea.reason, 500)?;
@@ -330,17 +363,17 @@ fn suggestion(material: &Material, picture: &Picture, idea: Idea) -> Option<Sugg
         })?),
         _ => return None,
     };
-    Some(Suggestion { id: random_hex(12), project: idea.project, kind: idea.kind, title, reason, text,
+    Some(Suggestion { id: random_hex(12), created_at: at, project: idea.project, kind: idea.kind, title, reason, text,
         session, sources, evidence, status: "waiting".into(), decided_at: 0, decision_reason: String::new() })
 }
 
-fn note(material: &Material, picture: &Picture, candidate: Memory) -> Option<Note> {
+fn note(material: &Material, picture: &Picture, candidate: Memory, at: u64) -> Option<Note> {
     let text = output_text(&candidate.text, 1_000)?;
     if !brain::known_scope(&candidate.scope, picture) || !brain::valid_entry(&text, &candidate.kind, "") { return None; }
     let project = picture.project(&candidate.scope).map(|p| p.id.as_str());
     let (sources, evidence) = material.references(&candidate.sources, &[&candidate.text], project)?;
     let evidence_keys = sources.iter().filter_map(|s| material.rows.get(s.trim_matches(['[', ']']))?.fresh.clone()).collect();
-    Some(Note { id: random_hex(12), scope: candidate.scope, kind: candidate.kind, text,
+    Some(Note { id: random_hex(12), created_at: at, scope: candidate.scope, kind: candidate.kind, text,
         from: "Chief reading in the Board".into(), until: String::new(), repeats_entry: None, evidence_keys, sources, evidence })
 }
 
@@ -348,14 +381,14 @@ fn private_output(state: &mut State, home: &Path, picture: &Picture, material: &
     let mut suggested = Vec::new();
     let limit = if brief { 2 } else { 5 };
     for idea in items(output, "suggestions") {
-        if suggested.len() == limit || state.suggestions.iter().filter(|s| s.status == "waiting").count() >= 100 { break; }
-        let Some(idea) = suggestion(material, picture, idea) else { continue };
+        if suggested.len() == limit || state.suggestions.iter().filter(|s| s.status == "waiting" || s.status.starts_with("mayHave")).count() >= 100 { break; }
+        let Some(idea) = suggestion(material, picture, idea, at) else { continue };
         if state.suggestions.iter().any(|s| s.status == "waiting" && s.project == idea.project && similar(&s.title, &idea.title))
             || state.declined.get(&idea.project).is_some_and(|titles| titles.iter().any(|s| similar(s, &idea.title))) { continue; }
         suggested.push(idea.id.clone());
         state.suggestions.push(idea);
     }
-    for point in items(output, "notes").filter_map(|n| note(material, picture, n)).take(6) {
+    for point in items(output, "notes").filter_map(|n| note(material, picture, n, at)).take(6) {
         add_note(state, home, point);
     }
     if brief && let Some(headline) = serde_json::from_value(output["headline"].clone()).ok().and_then(|s| material.statement(s, 240)) {
@@ -414,9 +447,21 @@ impl Chief {
     pub(super) fn wake(&self, picture: &Picture, clock: &dyn Fn() -> Zoned, manual: bool, runner: &Runner<'_>) -> Result<Option<Value>, String> {
         let now = clock();
         let settings = self.settings()?;
-        if !manual && !settings.on { return Ok(None); }
+        if !settings.on { return if manual { Err("Switch on the Chief first".into()) } else { Ok(None) }; }
         let state = self.state()?;
+        let mut state = state;
+        if state.last_picture == watch::signature(picture) && state.events.iter().any(|e| e.kind == "think") {
+            self.change_when_on(|state| {
+                if state.last_picture == watch::signature(picture) { state.events.retain(|e| e.kind != "think"); }
+                Ok(())
+            })?;
+            state = self.state()?;
+        }
         let Some(wake) = watch::due(&settings, &state, &now, manual) else { return Ok(None) };
+        if !manual && matches!(wake, watch::Wake::Brief)
+            && (picture.at < self.started_at || picture.at > millis(&now) || millis(&now) - picture.at > 10 * MINUTE) {
+            return Ok(None);
+        }
         if picture.at == 0 && !matches!(wake, watch::Wake::Ask) { return Ok(None); }
         let day = now.date().to_string();
         let (slots, funds) = state.available(&settings, &day);
@@ -434,28 +479,75 @@ impl Chief {
                 // Always leave a slot and part of the day's budget for the private check.
                 if slots >= 2 && funds >= 2 {
                     let site = sites[state.used_sites % sites.len()];
-                    self.run_web(site, &active_thinks, &now, funds / 2, clock, runner)?;
+                    self.run_web(site, (&active_thinks, picture), &now, funds / 2, clock, runner)?;
                 } else if state.events.iter().any(|e| !matches!(e.kind.as_str(), "brief" | "think" | "ask")
                     && e.at.saturating_add(10 * MINUTE) <= millis(&now)) {
                     think = false;
-                } else { return Ok(None); }
+                }
             }
         }
         let now = clock();
         let settings = self.settings()?;
-        if (!manual && !settings.on) || (!ask && watch::quiet(&settings, &now)) || ((brief || think) && now.date().to_string() != day) {
+        if !settings.on || (!ask && watch::quiet(&settings, &now)) || ((brief || think) && now.date().to_string() != day) {
             return Ok(None);
         }
         let state = self.state()?;
-        let original_question = ask.then(|| state.events.iter().find(|e| e.kind == "ask").map(|e| e.text.clone())).flatten();
+        let current;
+        let picture = if think {
+            current = crate::store::read_in::<Picture>(&self.home, PICTURE)?;
+            if current.at >= picture.at { &current } else { picture }
+        } else { picture };
+        if think && state.last_picture == watch::signature(picture) {
+            self.change_when_on(|state| {
+                if state.last_picture == watch::signature(picture) { state.events.retain(|e| e.kind != "think"); }
+                Ok(())
+            })?;
+            return Ok(None);
+        }
+        let question = ask.then(|| state.events.iter().find(|e| e.kind == "ask")).flatten();
+        if let Some(bad) = question.filter(|q| !valid_question(&q.text) || q.text == "[redacted]") {
+            self.change_when_on(|state| {
+                state.events.retain(|e| e.key != bad.key);
+                state.last_problem = "The question was closed because it could not be included.".into();
+                Ok(())
+            })?;
+            return Ok(None);
+        }
         let material = Material::collect(self, &state, picture, &now, ask)?;
+        let sent = event_keys(&material, &state.events, &now, brief, think, ask);
+        let missing: BTreeSet<_> = state.events.iter()
+            .filter(|e| event_due(e, &now, brief, think, ask) && !sent.contains(&e.key))
+            .filter(|e| e.kind != "ask" || question.is_some_and(|q| q.key == e.key))
+            .map(|e| e.key.clone()).collect();
+        if !missing.is_empty() {
+            self.change_when_on(|state| {
+                state.events.retain(|e| !missing.contains(&e.key));
+                state.last_problem = if question.is_some_and(|q| missing.contains(&q.key)) { "The question was closed because it could not be included." }
+                    else { "An event was closed because it could not be included." }.into();
+                Ok(())
+            })?;
+            return Ok(None);
+        }
+        if !brief && (sent.is_empty() || (ask && question.is_none())) { return Ok(None); }
         let role = brain::read_role(&self.home)?;
         let prompt = private_prompt(&role, &material, brief, ask);
         let kind = if brief { "brief" } else if ask { "ask" } else if think { "think" } else { "check" };
-        let run = self.begin(&now, kind, "", u64::MAX, |state| {
+        let reservation = self.begin(&now, kind, "", u64::MAX, |state| {
             if brief { state.begin_brief(&day)?; }
+            if think {
+                let signature = watch::signature(picture);
+                if state.last_picture == signature || self.stored_signature(picture)? != signature
+                    || !state.events.iter().any(|e| e.kind == "think" && sent.contains(&e.key)) {
+                    return Err(THINK_PASSED.into());
+                }
+            }
+            for event in state.events.iter_mut().filter(|e| sent.contains(&e.key)) { event.attempts += 1; }
             Ok(())
-        })?;
+        });
+        let run = match reservation {
+            Err(problem) if problem == THINK_PASSED => return Ok(None),
+            result => result?,
+        };
         let model = if brief { &settings.brief_model } else { &settings.check_model };
         let reply = runner(&self.home, agents::ChiefCall { model, prompt: &prompt, schema: PRIVATE_SCHEMA, dollars: dollars(run.cost), tools: agents::Tools::None });
         let completed = clock();
@@ -469,13 +561,12 @@ impl Chief {
             let Ok(output) = reply.output.as_ref() else { return };
             private_output(state, &self.home, picture, &material, output, brief, millis(&completed));
             if brief { state.brief_days.insert(day.clone()); }
-            let sent: BTreeSet<_> = event_keys(&material, &state.events, &now, brief, think, ask);
             state.events.retain(|e| !sent.contains(&e.key));
             state.last_picture = watch::signature(picture);
             if ask {
                 let headline = serde_json::from_value(output["headline"].clone()).ok().and_then(|s| material.statement(s, 350));
                 let points: Vec<_> = items(output, "moved").filter_map(|s| material.statement(s, 500)).take(6).collect();
-                let question = original_question.as_deref().unwrap_or_default();
+                let question = question.map_or("", |event| event.text.as_str());
                 state.recent_asks.insert(0, json!({ "at": millis(&completed), "question": question, "headline": headline, "points": points }));
                 state.recent_asks.truncate(10);
             }
@@ -487,16 +578,31 @@ impl Chief {
         Ok(None)
     }
 
-    fn run_web(&self, site: &Site, events: &[Event], now: &Zoned,
+    fn stored_signature(&self, picture: &Picture) -> Result<String, String> {
+        let latest = crate::store::read_in::<Picture>(&self.home, PICTURE)?;
+        Ok(watch::signature(if latest.at >= picture.at { &latest } else { picture }))
+    }
+
+    fn run_web(&self, site: &Site, scheduled: (&[Event], &Picture), now: &Zoned,
                cap: u64, clock: &dyn Fn() -> Zoned, runner: &Runner<'_>) -> Result<(), String> {
         let settings = self.settings()?;
-        let run = self.begin(now, "web", "", cap, |state| {
+        let (events, picture) = scheduled;
+        let reservation = self.begin(now, "web", "", cap, |state| {
+            let signature = watch::signature(picture);
+            if state.last_picture == signature || self.stored_signature(picture)? != signature
+                || !state.events.iter().any(|e| events.iter().any(|old| old.key == e.key)) {
+                return Err(THINK_PASSED.into());
+            }
             state.used_sites = state.used_sites.wrapping_add(1);
             for e in &mut state.events {
-                if events.iter().any(|old| old.key == e.key) { e.web_done = true; }
+                if events.iter().any(|old| old.key == e.key) { e.web_done = true; e.attempts += 1; }
             }
             Ok(())
-        })?;
+        });
+        let run = match reservation {
+            Err(problem) if problem == THINK_PASSED => return Ok(()),
+            result => result?,
+        };
         let reply = runner(&self.home, agents::ChiefCall { model: &settings.web_model, prompt: &web_prompt(site), schema: WEB_SCHEMA,
             dollars: dollars(run.cost), tools: agents::Tools::Web });
         let completed = clock();
@@ -508,14 +614,18 @@ impl Chief {
 }
 
 fn event_keys(material: &Material, events: &[Event], now: &Zoned, brief: bool, think: bool, ask: bool) -> BTreeSet<String> {
-    let at = millis(now);
     events.iter().filter(|e| material.rows.values().any(|r| r.event.as_deref() == Some(e.key.as_str())))
-        .filter(|e| match e.kind.as_str() {
-            "ask" => ask,
-            "think" => think && e.at.saturating_add(10 * MINUTE) <= at,
-            "brief" => brief,
-            _ => e.at.saturating_add(10 * MINUTE) <= at,
-        }).map(|e| e.key.clone()).collect()
+        .filter(|e| event_due(e, now, brief, think, ask)).map(|e| e.key.clone()).collect()
+}
+
+fn event_due(e: &Event, now: &Zoned, brief: bool, think: bool, ask: bool) -> bool {
+    let settled = e.at.saturating_add(10 * MINUTE) <= millis(now);
+    match e.kind.as_str() {
+        "ask" => ask,
+        "think" => think && settled,
+        "brief" => brief,
+        _ => settled,
+    }
 }
 
 #[cfg(test)]

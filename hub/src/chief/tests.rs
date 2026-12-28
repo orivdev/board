@@ -15,7 +15,7 @@ impl Temp {
 
     pub fn chief(&self, settings: Settings) -> Chief {
         store::save_in(&self.0, "config.json", &store::Config { chief: settings, ..Default::default() }).unwrap();
-        Chief::new(self.0.clone())
+        Chief { started_at: 0, ..Chief::new(self.0.clone()) }
     }
 }
 
@@ -96,7 +96,7 @@ fn exhausted_dollars_stop_an_ask_even_when_run_slots_remain() {
 fn delayed_brief_runs_once_on_the_local_day_even_after_a_restart() {
     let dir = Temp::new();
     let chief = dir.chief(settings());
-    let picture = picture();
+    let mut picture = picture();
     let morning = at("2026-11-01T07:55:00-05:00[America/New_York]");
     let afternoon = at("2026-11-01T16:00:00-05:00[America/New_York]");
     let calls = Cell::new(0);
@@ -106,6 +106,7 @@ fn delayed_brief_runs_once_on_the_local_day_even_after_a_restart() {
         agents::ChiefReply { cost: Some(0.02), output: Ok(json!({ "headline": {"text": "Catalog is ready.", "sources": ["[m1]"]} })) }
     };
     assert!(chief.wake(&picture, &|| morning.clone(), false, &runner).unwrap().is_none());
+    picture.at = millis(&afternoon);
     assert_eq!(chief.wake(&picture, &|| afternoon.clone(), false, &runner).unwrap().unwrap()["headline"]["text"], "Catalog is ready.");
     let restarted = Chief::new(dir.path().into());
     assert!(restarted.wake(&picture, &|| afternoon.clone(), true, &runner).unwrap().is_none());
@@ -221,7 +222,7 @@ fn scheduled_events_wait_ten_minutes_and_normal_runs_stay_twenty_minutes_apart()
 fn a_failed_brief_can_retry_once_and_a_success_ends_the_day() {
     let dir = Temp::new();
     let chief = dir.chief(Settings { daily_runs: 3, daily_dollars: 1.0, ..settings() });
-    let picture = picture();
+    let mut picture = picture();
     let first = at("2026-02-16T09:00:00Z[UTC]");
     let after_rest = at("2026-02-16T09:30:00Z[UTC]");
     let calls = Cell::new(0);
@@ -231,8 +232,10 @@ fn a_failed_brief_can_retry_once_and_a_success_ends_the_day() {
             else { Ok(json!({ "headline": {"text": "Ready for review.", "sources": ["m1"]} })) };
         agents::ChiefReply { cost: Some(0.01), output }
     };
+    picture.at = millis(&first);
     assert!(chief.wake(&picture, &|| first.clone(), false, &runner).is_err());
     assert!(chief.wake(&picture, &|| first.clone(), false, &runner).unwrap().is_none());
+    picture.at = millis(&after_rest);
     assert!(chief.wake(&picture, &|| after_rest.clone(), false, &runner).unwrap().is_some());
     assert!(chief.wake(&picture, &|| after_rest.clone(), true, &runner).unwrap().is_none());
     assert_eq!(calls.get(), 2);
@@ -250,4 +253,142 @@ fn old_receipts_and_inactive_events_are_pruned() {
     assert!(state.seen.contains("active"));
     assert!(!state.seen.contains("old"));
     assert!(state.receipts.is_empty());
+}
+
+#[test]
+fn omitted_questions_close_without_spending_and_runnable_events_stop_after_two_failures() {
+    let home = Temp::new();
+    let chief = home.chief(Settings { daily_runs: 5, daily_dollars: 3.0, ..settings() });
+    let now = at("2026-02-16T10:00:00Z[UTC]");
+    chief.change(|s| {
+        s.event("bad".into(), millis(&now), "ask", "", &"a\u{1}".repeat(700));
+        Ok(())
+    }).unwrap();
+    let pic = picture();
+    assert!(chief.wake(&pic, &|| now.clone(), false, &|_, _| panic!("question was missing")).unwrap().is_none());
+    assert!(chief.state().unwrap().runs.is_empty());
+    assert!(chief.state().unwrap().last_problem.contains("could not be included"));
+    chief.change(|s| {
+        s.event("good".into(), millis(&now), "ask", "", "What changed in Catalog?");
+        Ok(())
+    }).unwrap();
+    let calls = Cell::new(0);
+    let fail = |_: &Path, call: agents::ChiefCall<'_>| {
+        calls.set(calls.get() + 1);
+        assert!(call.prompt.contains("What changed in Catalog?"));
+        agents::ChiefReply { cost: Some(0.01), output: Err("Service unavailable".into()) }
+    };
+    for hour in [10, 11] {
+        let time = at(&format!("2026-02-16T{hour}:00:00Z[UTC]"));
+        assert!(chief.wake(&pic, &|| time.clone(), false, &fail).is_err());
+    }
+    assert!(chief.state().unwrap().events.is_empty());
+    assert!(chief.state().unwrap().last_problem.contains("closed after two attempts"));
+    let later = at("2026-02-16T12:00:00Z[UTC]");
+    assert!(chief.wake(&pic, &|| later.clone(), false, &fail).unwrap().is_none());
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn rollback_cannot_reopen_pruned_daily_or_learning_allowances() {
+    let home = Temp::new();
+    let chief = home.chief(Settings { daily_runs: 1, ..settings() });
+    let now = at("2026-02-16T10:00:00Z[UTC]");
+    chief.change(|s| {
+        let mut job = learn::job(vec!["a".repeat(24)], Some(0.5))?;
+        job.id = "job".into();
+        s.learning_job = Some(job);
+        Ok(())
+    }).unwrap();
+    for batch in ["", "job"] {
+        let run = chief.begin(&now, "check", batch, micros(0.5), |_| Ok(())).unwrap();
+        chief.finish(&run, Some(0.5), None, &now, |_| {}).unwrap();
+    }
+    chief.change(|s| { s.prune(millis(&now) + 31 * DAY); Ok(()) }).unwrap();
+    let reopened = Chief::new(home.path().to_owned());
+    let ledger = reopened.state().unwrap();
+    assert_eq!(ledger.runs.len(), 1);
+    assert_eq!(ledger.usage("2026-02-16"), (1, micros(0.5)));
+    assert_eq!(ledger.runs[0].batch, "job");
+    assert!(ledger.runs[0].finished);
+    for batch in ["", "job"] {
+        assert!(reopened.begin(&now, "check", batch, micros(0.5), |_| Ok(())).is_err());
+    }
+    let earlier = at("2026-02-15T10:00:00Z[UTC]");
+    assert!(reopened.begin(&earlier, "check", "", micros(0.5), |_| Ok(())).is_err());
+}
+
+#[test]
+fn an_automatic_brief_requires_a_picture_from_this_start_and_the_last_ten_minutes() {
+    let home = Temp::new();
+    let mut chief = home.chief(settings());
+    let now = at("2026-02-16T10:00:00Z[UTC]");
+    let mut pic = picture();
+    let runner = |_: &Path, _: agents::ChiefCall<'_>| agents::ChiefReply {
+        cost: Some(0.01), output: Ok(json!({"headline": {"text": "Catalog is ready.", "sources": ["m1"]}}))
+    };
+    chief.started_at = millis(&now) - 5 * MINUTE;
+    for age in [11, 6] {
+        pic.at = millis(&now) - age * MINUTE;
+        assert!(chief.wake(&pic, &|| now.clone(), false, &|_, _| panic!("ran on an old picture")).unwrap().is_none());
+    }
+    assert!(chief.state().unwrap().runs.is_empty());
+    pic.at = millis(&now) - 5 * MINUTE;
+    assert!(chief.wake(&pic, &|| now.clone(), false, &runner).unwrap().is_some());
+}
+
+#[test]
+fn unchanged_thinking_slots_expire_and_a_completed_project_cannot_stall() {
+    let home = Temp::new();
+    let chief = home.chief(settings());
+    let mut pic = picture();
+    pic.projects[0].tasks.push(Task { state: "next".into(), ..Default::default() });
+    let first = at("2026-02-16T10:00:00Z[UTC]");
+    let observe = |s: &mut State, stamp| watch::observe(s, &settings(), &pic, &at(stamp));
+    chief.change(|s| {
+        s.brief_days.insert(first.date().to_string());
+        observe(s, "2026-02-16T10:00:00Z[UTC]");
+        observe(s, "2026-02-16T11:00:00Z[UTC]");
+        assert!(s.events.is_empty());
+        Ok(())
+    }).unwrap();
+    pic.projects[0].tasks[0].state = "done".into();
+    chief.change(|s| {
+        watch::observe(s, &settings(), &pic, &at("2026-02-16T14:59:00Z[UTC]"));
+        assert!(s.stalls.is_empty());
+        assert!(s.events.is_empty());
+        watch::observe(s, &settings(), &pic, &at("2026-02-16T15:00:00Z[UTC]"));
+        assert!(s.events.iter().any(|e| e.kind == "think"));
+        s.last_picture = watch::signature(&pic);
+        Ok(())
+    }).unwrap();
+    let wake = at("2026-02-16T15:11:00Z[UTC]");
+    assert!(chief.wake(&pic, &|| wake.clone(), false, &|_, _| panic!("ran with unchanged picture")).unwrap().is_none());
+    assert!(chief.state().unwrap().events.is_empty());
+}
+
+#[test]
+fn snapshot_is_cached_capped_and_limited_to_waiting_or_uncertain_suggestions() {
+    let home = Temp::new();
+    let chief = home.chief(settings());
+    chief.change(|s| {
+        for index in 0..150 {
+            let evidence = vec![json!({"id":"m1", "text":"e".repeat(600)})];
+            s.suggestions.push(serde_json::from_value(json!({
+                "id": index.to_string(), "createdAt": index, "title":"An idea", "text": "x".repeat(1_800),
+                "kind":"idea", "project":"example/catalog", "reason":"Check", "decidedAt":0, "decisionReason":"",
+                "status":if index == 149 { "approved" } else if index == 148 { "mayHaveBeenAdded" } else { "waiting" },
+                "evidence": evidence
+            })).unwrap());
+        }
+        Ok(())
+    }).unwrap();
+    let view = chief.view();
+    assert_eq!(chief.cached_view.lock().unwrap().as_ref().unwrap().1, view);
+    assert!(view.to_string().len() <= SNAPSHOT_BYTES);
+    assert!(view["omittedCount"].as_u64().unwrap() > 0);
+    assert_eq!(view["suggestions"][0]["id"], "148");
+    assert_eq!(view["suggestions"][0]["evidence"][0]["text"].as_str().unwrap().len(), 160);
+    assert_eq!(view["suggestions"][0]["revision"].as_str().unwrap().len(), 24);
+    assert!(!view["suggestions"].as_array().unwrap().iter().any(|s| s["status"] == "approved"));
 }

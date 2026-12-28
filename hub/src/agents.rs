@@ -14,8 +14,8 @@ fn find(program: &str) -> Option<PathBuf> {
     places.into_iter().map(|dir| dir.join(program)).find(|p| p.is_file())
 }
 
-/// Asks `claude`, `codex` or `antigravity`. Returns its answer, and the tokens used when it says.
-pub fn ask(agent: &str, prompt: &str) -> Result<(String, u64), String> {
+/// Asks a coding agent and reports any Claude cost, even when the answer fails.
+fn ask(agent: &str, prompt: &str, report_cost: impl FnOnce(f64)) -> Result<(String, u64), String> {
     let folder = std::env::temp_dir().join(format!("oriv-board-{}", random_hex(6)));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let answer = folder.join("answer.txt");
@@ -34,18 +34,20 @@ pub fn ask(agent: &str, prompt: &str) -> Result<(String, u64), String> {
             let key = if program == "claude" { claude_env(&mut command, &crate::store::home())? } else { None };
             let (success, out) = run(command.args(&arguments), prompt, &folder, LIMIT)?;
             let out = without_key(out, key.as_deref());
-            if success { Ok(out) } else { Err(format!("{program} stopped without an answer")) }
-        })
-        .map(|out| std::fs::read_to_string(&answer).unwrap_or(out))
-        .map(|out| if program == "claude" { claude_answer(&out) } else { (out, 0) });
+            let (answer, tokens, cost) = if program == "claude" { claude_answer(&out) }
+                else { (std::fs::read_to_string(&answer).unwrap_or(out), 0, None) };
+            if let Some(cost) = cost { report_cost(cost); }
+            if success { Ok((answer, tokens)) } else { Err(format!("{program} stopped without an answer")) }
+        });
     let _ = std::fs::remove_dir_all(&folder);
     result
 }
 
-fn claude_answer(out: &str) -> (String, u64) {
-    let Ok(reply) = serde_json::from_str::<serde_json::Value>(out) else { return (out.to_owned(), 0) };
+fn claude_answer(out: &str) -> (String, u64, Option<f64>) {
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(out) else { return (out.to_owned(), 0, None) };
     let tokens = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].iter().filter_map(|k| reply["usage"][k].as_u64()).sum();
-    (reply["result"].as_str().unwrap_or(out).to_owned(), tokens)
+    let cost = reply["total_cost_usd"].as_f64().filter(|cost| cost.is_finite() && *cost >= 0.0);
+    (reply["result"].as_str().unwrap_or(out).to_owned(), tokens, cost)
 }
 
 fn claude_env(command: &mut Command, home: &Path) -> Result<Option<String>, String> {
@@ -248,7 +250,7 @@ pub struct About {
     pub about: String,
 }
 
-pub fn summarise(agent: &str, project: &str, material: &str) -> Result<(Reading, u64), String> {
+pub fn summarise(agent: &str, project: &str, material: &str, report_cost: impl FnOnce(f64)) -> Result<(Reading, u64), String> {
     let now = jiff::Zoned::now().strftime("%A %-d %B, %H:%M (%Z)").to_string();
     let prompt = format!(
         "You keep the owner of many projects informed. Read the material about the project \"{project}\" and say what is happening.\n{CAREFUL}\n\
@@ -259,7 +261,7 @@ Shape: {{\"line\": \"what is happening right now, under 12 words, no project nam
 \"tasks\": [{{\"id\": \"copy it for a known task, leave empty for a new one\", \"n\": number of the session it comes from or 0, \"title\": \"a real piece of work, under 10 words, starting with a verb\", \"state\": \"doing, next, waiting or done\", \"note\": \"for waiting: the decision or event it waits for, only if the title does not already say it; otherwise empty. Leave it empty when it is not known; never write about what the material lacks\", \"you\": true only when it waits for the owner to decide, approve, check or do something}}]}}\n\
 Tasks: list every known task that still matters with its present state, then new ones the material clearly shows. At most 12 that are not done. Join small steps into one task. When a session ends with a real question to the owner, make it a task that waits for them, with the question itself as the title or note, understandable on its own. An offer to help or a polite closing line is not a question. Use \"doing\" only for work under way. Use \"waiting\" when it waits for the owner, another person, a date or another session. Use \"done\" only when the material says it is finished. Never add a task listed as removed.\n===\n{material}\n==="
     );
-    let (answer, tokens) = ask(agent, &prompt)?;
+    let (answer, tokens) = ask(agent, &prompt, report_cost)?;
     let mut reading: Reading = read_json(&answer)?;
     if reading.status.trim().is_empty() { return Err("The agent sent an empty summary".into()); }
     reading.settle();
@@ -271,7 +273,7 @@ pub fn describe_design(agent: &str, project: &str, material: &str) -> Result<Des
         "Describe the visual design system of \"{project}\" from its files.\n{CAREFUL}\n\
 Shape: {{\"summary\": \"two sentences on the look\", \"colors\": [{{\"name\": \"role\", \"hex\": \"#rrggbb\"}}], \"typography\": \"fonts and sizes in one or two sentences\", \"spacing\": \"spacing and corner scale in one sentence\", \"components\": [\"up to 8 reusable parts\"]}}\nGive at most 10 colours, the main ones first, from the light appearance.\n===\n{material}\n==="
     );
-    let mut design: Design = read_json(&ask(agent, &prompt)?.0)?;
+    let mut design: Design = read_json(&ask(agent, &prompt, |_| {})?.0)?;
     design.colors.retain(|c| c.hex.len() == 7 && c.hex.starts_with('#') && c.hex[1..].bytes().all(|b| b.is_ascii_hexdigit()));
     design.at = now_ms();
     design.agent = agent.into();
@@ -314,8 +316,8 @@ mod tests {
 
     #[test]
     fn reads_claudes_answer_and_its_tokens() {
-        assert_eq!(claude_answer(r#"{"result":"{}","usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":2}}"#), ("{}".to_owned(), 17));
-        assert_eq!(claude_answer("plain"), ("plain".to_owned(), 0));
+        assert_eq!(claude_answer(r#"{"result":"{}","total_cost_usd":0.013,"usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":2}}"#), ("{}".to_owned(), 17, Some(0.013)));
+        assert_eq!(claude_answer("plain"), ("plain".to_owned(), 0, None));
     }
 
     #[test]

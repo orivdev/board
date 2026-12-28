@@ -47,10 +47,13 @@ fn stalled(settings: &Settings, since: u64, now: &Zoned) -> bool {
 pub(super) fn signature(picture: &Picture) -> String {
     let mut rows = Vec::new();
     for p in &picture.projects {
-        rows.push(digest(&[&p.id, &p.state, &p.updated_at.to_string(), &p.name]));
+        rows.push(digest(&[&p.id, &p.state, &p.updated_at.to_string(), &p.name, &p.now]));
         if let Some(s) = &p.summary { rows.push(digest(&[&p.id, &s.goal, &s.status, &s.line])); }
-        for t in &p.tasks { rows.push(digest(&[&p.id, &t.id, &t.state, &t.title, &t.note])); }
-        for s in &p.shipped { rows.push(digest(&[&p.id, &s.url, &s.at.to_string()])); }
+        for s in &p.sessions {
+            rows.push(digest(&[&p.id, &s.at.environment, &s.at.thread, &s.title, &s.state, &s.about, &s.updated_at.to_string()]));
+        }
+        for t in &p.tasks { rows.push(digest(&[&p.id, &t.id, &t.state, &t.title, &t.note, &t.at.to_string(), if t.you { "owner" } else { "" }])); }
+        for s in &p.shipped { rows.push(digest(&[&p.id, &s.url, &s.at.to_string(), &s.kind, &s.title])); }
     }
     for n in &picture.needs { rows.push(digest(&[&n.id, &n.title, &n.detail])); }
     for m in &picture.machines { rows.push(digest(&[&m.environment, &m.state])); }
@@ -71,11 +74,17 @@ pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture,
         state.enabled_at = at;
         state.last_picture = signature(picture);
     }
-    let changed = state.last_picture != signature(picture)
-        || state.events.iter().any(|e| !matches!(e.kind.as_str(), "think" | "brief" | "ask"));
-    if changed && let Some(slot) = settings.think_at.iter().filter(|t| time(t) <= now.time()).max() {
-        state.event(format!("think:{day}:{slot}"), at, "think", "", "Scheduled review is due");
+    let changed = state.last_picture != signature(picture);
+    let slots: BTreeSet<_> = settings.think_at.iter().filter(|t| time(t) <= now.time()).collect();
+    for slot in &slots {
+        let key = format!("think:{day}:{slot}");
+        if changed && Some(slot) == slots.last() {
+            state.event(key, at, "think", "", "Scheduled review is due");
+        } else if state.seen.insert(key.clone()) {
+            state.seen_at.insert(key, at);
+        }
     }
+    if !changed { state.events.retain(|e| e.kind != "think"); }
     let mut present = BTreeSet::new();
     let mut active_seen = BTreeSet::new();
     for need in picture.needs.iter().filter(|n| matches!(n.kind.as_str(), "task" | "reply" | "question" | "connection")) {
@@ -109,7 +118,7 @@ pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture,
         }
         let active = p.sessions.iter().any(|s| s.state == "running");
         let outstanding = p.tasks.iter().any(|t| matches!(t.state.as_str(), "doing" | "next"));
-        if active || outstanding || state.stalls.contains_key(&p.id) {
+        if outstanding {
             eligible.insert(p.id.clone());
             let observed = state.stalls.entry(p.id.clone()).or_insert(at);
             *observed = (*observed).max(p.updated_at);
@@ -123,7 +132,9 @@ pub(super) fn observe(state: &mut State, settings: &Settings, picture: &Picture,
         }
     }
     state.stalls.retain(|id, _| eligible.contains(id));
+    state.events.retain(|e| e.kind != "stalled" || eligible.contains(&e.project));
     state.active_seen = active_seen;
+    state.machines.retain(|id, _| picture.machines.iter().any(|machine| machine.environment == *id));
     for machine in &picture.machines {
         let previous = state.machines.insert(machine.environment.clone(), machine.state.clone());
         if previous.is_some_and(|p| p != machine.state) && matches!(machine.state.as_str(), "low" | "away") {

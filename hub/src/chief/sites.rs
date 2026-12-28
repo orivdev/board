@@ -110,9 +110,8 @@ pub(super) fn probe(chief: &Chief, now: &Zoned) -> Result<(), String> {
         checks.into_iter().filter_map(|(site, worker)| Some((site, worker.join().ok()?))).collect::<Vec<_>>()
     });
     // Discard probes for sites removed while the requests were in flight.
-    let current = chief.settings()?;
-    if !current.on { return Ok(()); }
-    chief.change(|state| {
+    chief.change_when_on(|state| {
+        let current = chief.settings()?;
         state.sites.retain(|id, _| current.sites.iter().any(|s| s.id() == *id));
         for (site, ok) in results {
             let id = site.id();
@@ -124,7 +123,8 @@ pub(super) fn probe(chief: &Chief, now: &Zoned) -> Result<(), String> {
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

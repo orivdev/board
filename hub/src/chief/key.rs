@@ -3,9 +3,9 @@
 use crate::store;
 use std::{fs, io::{self, Read}, path::Path};
 
-const NAME: &str = "claude.key";
+pub(super) const NAME: &str = "claude.key";
 
-fn valid(key: &str) -> bool {
+pub(super) fn valid(key: &str) -> bool {
     (28..=256).contains(&key.len()) && key.starts_with("sk-ant-")
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
