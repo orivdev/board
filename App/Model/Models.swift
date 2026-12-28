@@ -46,9 +46,23 @@ struct Need: Codable, Identifiable, Sendable {
     var thread: ThreadRef?
     var questions: [Question]
     var request: String
+
+    /// One single-select question with two short options and no descriptions: eligible for one-tap Undo send.
+    var identity: String {
+        [id, thread?.environment ?? "", thread?.thread ?? "", request]
+            .map { "\($0.utf8.count):\($0)" }.joined()
+    }
+
+    var quickQuestion: (question: Question, options: [Question.Option])? {
+        guard kind == "question", questions.count == 1, let question = questions.first,
+              question.multiSelect != true, let options = question.options, options.count == 2,
+              options.allSatisfy({ $0.label.count <= 18 && ($0.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        else { return nil }
+        return (question, options)
+    }
 }
 
-struct Question: Codable, Identifiable, Sendable {
+struct Question: Codable, Identifiable, Equatable, Sendable {
     struct Option: Codable, Hashable, Sendable {
         var label: String
         var description: String?
@@ -223,7 +237,38 @@ struct Agent: Codable, Hashable, Sendable {
     var model: String
 }
 
-struct BoardSettings: Codable, Sendable {
+struct BoardSettings: Codable, Equatable, Sendable {
+    enum Change: Encodable {
+        case chatAgent(Agent?), summaryAgent(String), autoSummaries(Bool)
+
+        var field: PartialKeyPath<BoardSettings> {
+            switch self {
+            case .chatAgent: \.chatAgent
+            case .summaryAgent: \.summaryAgent
+            case .autoSummaries: \.autoSummaries
+            }
+        }
+
+        private enum CodingKeys: String, CodingKey { case chatAgent, summaryAgent, autoSummaries }
+
+        func encode(to encoder: any Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            switch self {
+            case .chatAgent(let value): try fields.encode(value, forKey: .chatAgent)
+            case .summaryAgent(let value): try fields.encode(value, forKey: .summaryAgent)
+            case .autoSummaries(let value): try fields.encode(value, forKey: .autoSummaries)
+            }
+        }
+
+        func apply(to settings: inout BoardSettings) {
+            switch self {
+            case .chatAgent(let value): settings.chatAgent = value
+            case .summaryAgent(let value): settings.summaryAgent = value
+            case .autoSummaries(let value): settings.autoSummaries = value
+            }
+        }
+    }
+
     var chatAgent: Agent?
     var summaryAgent = "claude"
     var autoSummaries = false

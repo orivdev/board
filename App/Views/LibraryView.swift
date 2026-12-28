@@ -5,67 +5,78 @@ struct LibraryView: View {
     @Environment(BoardModel.self) private var model
     @State private var editing: Decision?
     @State private var stack: Stack?
-    #if os(macOS)
-    private let ticked = "Ticked"
-    #else
-    private let ticked = "Switched on"
-    #endif
 
     var body: some View {
         let library = model.board.library
-        Screen(title: "Your usual choices", lede: "New projects start from these, and the agents in T3 Code follow them.", width: 760) {
+        Screen(title: "Library", lede: "New projects start from these choices, and your agents follow them.") {
             ProblemBar()
-            SectionBox("How you work", note: "\(ticked) for new projects") {
-                Panel {
-                    ForEach(library.decisions) { decision in
-                        HStack(spacing: OrivSpacing.medium) {
-                            #if os(macOS)
-                            Toggle(isOn: chosen(decision)) { words(decision) }.toggleStyle(.checkbox)
-                            Spacer(minLength: 0)
-                            Button("Edit") { editing = decision }.buttonStyle(.borderless)
-                            #else
-                            // The words open the editor and the switch only switches.
-                            Button { editing = decision } label: { words(decision).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }.buttonStyle(.plain).accessibilityHint("Edit")
-                            Toggle(decision.title, isOn: chosen(decision)).labelsHidden()
-                            #endif
+            SplitColumns {
+                OpenSection("How you work") {
+                    OpenList {
+                        ForEach(library.decisions) { decision in
+                            HStack(alignment: .top, spacing: 12) {
+                                #if os(macOS)
+                                Toggle(isOn: chosen(decision)) { words(decision) }.toggleStyle(.checkbox).tint(Look.brandFill)
+                                Spacer(minLength: 8)
+                                Button("Edit") { editing = decision }.buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink2)
+                                #else
+                                Button { editing = decision } label: { words(decision).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }
+                                    .buttonStyle(.plain).accessibilityHint("Edit")
+                                Toggle(decision.title, isOn: chosen(decision)).labelsHidden().tint(Look.brandFill)
+                                #endif
+                            }
                         }
                     }
+                } trailing: {
+                    Button("Add", systemImage: "plus") { editing = Decision(id: UUID().uuidString, title: "", text: "", on: true) }.secondaryButton()
                 }
-            } trailing: {
-                Button("Add", systemImage: "plus") { editing = Decision(id: UUID().uuidString, title: "", text: "", on: true) }.buttonStyle(.glass)
-            }
-            SectionBox("Tools and technologies") {
-                ForEach(library.stacks) { item in
-                    VStack(alignment: .leading, spacing: OrivSpacing.small) {
-                        HStack { Text(item.name).font(Look.name).foregroundStyle(Look.ink); Spacer(); Button("Edit") { stack = item }.buttonStyle(.borderless) }
-                        FactsPanel(facts: item.parts)
+            } right: {
+                OpenSection("Design systems") {
+                    if library.designs.isEmpty {
+                        Text("None saved yet. Open a project, choose Design, and save its design for new projects.")
+                            .font(Look.secondary).foregroundStyle(Look.ink2).tonalBand()
+                    } else {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(library.designs) { saved in
+                                DesignCard(design: saved.design, title: saved.name) { change { $0.designs.removeAll { $0.id == saved.id } } }
+                            }
+                        }
                     }
-                    .padding(.bottom, OrivSpacing.small)
+                } trailing: {
+                    if !library.designs.isEmpty { Text("\(library.designs.count) saved").font(Look.small).foregroundStyle(Look.ink3).monospacedDigit() }
                 }
-            } trailing: {
-                Button("Add", systemImage: "plus") { stack = Stack(id: UUID().uuidString, name: "", parts: [Fact(name: "Language", value: "")]) }.buttonStyle(.glass)
-            }
-            SectionBox("Design systems") {
-                if library.designs.isEmpty { Panel { Text("None saved yet. Open a project, choose Design, and save its design for new projects.").foregroundStyle(Look.ink2) } }
-                ForEach(library.designs) { saved in
-                    HStack {
-                        Text(saved.name).font(Look.name).foregroundStyle(Look.ink)
-                        Spacer()
-                        Button("Remove", role: .destructive) { change { $0.designs.removeAll { $0.id == saved.id } } }.buttonStyle(.borderless)
+
+                OpenSection("Tools and technologies") {
+                    if library.stacks.isEmpty {
+                        Text("No stacks saved yet.").font(Look.secondary).foregroundStyle(Look.ink3)
+                    } else {
+                        VStack(alignment: .leading, spacing: 18) {
+                            ForEach(library.stacks) { item in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(item.name).font(Look.name).foregroundStyle(Look.ink)
+                                        Spacer()
+                                        Button("Edit") { stack = item }.buttonStyle(.plain).font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink2)
+                                    }
+                                    Rectangle().fill(Look.line).frame(height: 0.5)
+                                    FactsPanel(facts: item.parts)
+                                }
+                            }
+                        }
                     }
-                    DesignCard(design: saved.design)
+                } trailing: {
+                    Button("Add", systemImage: "plus") { stack = Stack(id: UUID().uuidString, name: "", parts: [Fact(name: "Language", value: "")]) }.secondaryButton()
                 }
             }
         }
-        .navigationTitle("Library").toolbarTitleDisplayModeInline()
         .sheet(item: $editing) { DecisionEditor(decision: $0) }
         .sheet(item: $stack) { StackEditor(stack: $0) }
     }
 
     private func words(_ decision: Decision) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             Text(decision.title).font(Look.name).foregroundStyle(Look.ink)
-            Text(decision.text).font(.subheadline).foregroundStyle(Look.ink3).multilineTextAlignment(.leading)
+            Text(decision.text).font(Look.secondary).foregroundStyle(Look.ink3).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -74,21 +85,15 @@ struct LibraryView: View {
     }
 
     private func change(_ edit: (inout Library) -> Void) {
-        var library = model.board.library
-        edit(&library)
+        var library = model.board.library; edit(&library)
         Task { _ = await model.attempt { try await model.save(library) } }
     }
 }
 
-/// A sheet with Cancel and a main button, sized for the Mac.
 struct EditorSheet<Content: View>: View {
     @Environment(\.dismiss) private var dismiss
-    var title: String
-    var action = "Save"
-    var tall = false
-    var ready: Bool
-    var remove: (() async -> Bool)?
-    var save: () async -> Bool
+    var title: String; var action = "Save"; var tall = false; var ready: Bool
+    var remove: (() async -> Bool)?; var save: () async -> Bool
     @ViewBuilder var content: Content
     @State private var working = false
 
@@ -134,8 +139,7 @@ private struct DecisionEditor: View {
     }
 
     private func save(_ edit: (inout Library) -> Void) async -> Bool {
-        var library = model.board.library
-        edit(&library)
+        var library = model.board.library; edit(&library)
         return await model.attempt { try await model.save(library) }
     }
 }
@@ -167,77 +171,114 @@ private struct StackEditor: View {
     }
 
     private func save(_ edit: (inout Library) -> Void) async -> Bool {
-        var library = model.board.library
-        edit(&library)
+        var library = model.board.library; edit(&library)
         return await model.attempt { try await model.save(library) }
     }
 }
 
 struct NewProjectView: View {
     @Environment(BoardModel.self) private var model
-    @State private var new = NewProject()
+    @Environment(\.dismiss) private var dismiss
+    @State var new = NewProject()
     @State private var filled = false
+    @State private var working = false
 
-    #if os(macOS)
-    private func field(_ title: String, @ViewBuilder _ input: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: OrivSpacing.xs) {
-            Text(title).foregroundStyle(Look.ink)
-            input().labelsHidden().textFieldStyle(.roundedBorder)
-        }
-    }
-    #endif
+    private var ready: Bool { !new.name.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
         let library = model.board.library
-        EditorSheet(title: "New project", action: "Create", tall: true, ready: !new.name.trimmingCharacters(in: .whitespaces).isEmpty) {
-            await model.attempt { try await model.create(new) }
-        } content: {
-            Section {
+        NavigationStack {
+            Screen(title: "New project", lede: "Starts from your Library choices and opens in T3 Code.", backTitle: "Projects") {
+                VStack(alignment: .leading, spacing: 14) {
+                    InputField(title: "Name", label: "Name", placeholder: "Budget tracker", text: $new.name)
+                    InputField(title: "What is it for?", label: "What is it for?", placeholder: "One or two sentences", text: $new.goal, lines: 3...6)
+                }
+                .focusCard(padding: 20)
+
+                SplitColumns {
+                    OpenSection("Setup") {
+                        OpenList(rowPadding: 10) {
+                            LabeledRow("Tools and technologies") {
+                                Picker("Tools and technologies", selection: $new.stack) {
+                                    Text("Decide later").tag(Stack?.none)
+                                    ForEach(library.stacks) { Text($0.name).tag(Optional($0)) }
+                                }.labelsHidden().tint(Look.ink).fixedSize()
+                            }
+                            LabeledRow("Design system") {
+                                Picker("Design system", selection: $new.design) {
+                                    Text("Decide later").tag(SavedDesign?.none)
+                                    ForEach(library.designs) { Text($0.name).tag(Optional($0)) }
+                                }.labelsHidden().tint(Look.ink).fixedSize()
+                            }
+                            LabeledRow("Machine") {
+                                Picker("Machine", selection: $new.environment) {
+                                    ForEach(model.board.machines.filter { $0.state != "away" }) { Text($0.name).tag($0.environment) }
+                                }.labelsHidden().tint(Look.ink).fixedSize()
+                            }
+                            LabeledRow("Agent") {
+                                Picker("Agent", selection: $new.agent) {
+                                    ForEach(model.board.agents) { choice in
+                                        #if os(iOS)
+                                        ForEach(choice.models) { Text("\(shortAgentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
+                                        #else
+                                        ForEach(choice.models) { Text("\(agentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
+                                        #endif
+                                    }
+                                }.labelsHidden().tint(Look.ink).fixedSize()
+                            }
+                            SwitchRow(title: "Start building straight away", note: "Opens a first session from your goal", isOn: $new.start, disabled: new.goal.isEmpty)
+                        }
+                        Text("Saved to docs/project-setup.md so every agent follows your choices from the start.")
+                            .font(Look.small).foregroundStyle(Look.ink3).padding(.top, 4)
+                    }
+                } right: {
+                    OpenSection("How you work") {
+                        OpenList(rowPadding: 10) {
+                            ForEach(library.decisions) { decision in
+                                let binding = Binding { new.decisions.contains(decision) } set: { on in
+                                    if on { new.decisions.append(decision) } else { new.decisions.removeAll { $0.id == decision.id } }
+                                }
+                                #if os(macOS)
+                                Toggle(decision.title, isOn: binding).toggleStyle(.checkbox).tint(Look.brandFill).font(Look.body).foregroundStyle(Look.ink)
+                                #else
+                                Toggle(decision.title, isOn: binding).tint(Look.brandFill).font(Look.body).foregroundStyle(Look.ink)
+                                #endif
+                            }
+                        }
+                    } trailing: { Text("From Library").font(Look.small).foregroundStyle(Look.ink3) }
+                }
+            } trailing: {
                 #if os(macOS)
-                field("Name") { TextField("Name", text: $new.name, prompt: Text("Budget tracker")) }
-                field("What is it for?") { TextField("What is it for?", text: $new.goal, prompt: Text("One or two sentences"), axis: .vertical).lineLimit(2...6) }
-                #else
-                TextField("Name", text: $new.name, prompt: Text("Name, such as Budget tracker"))
-                TextField("What is it for?", text: $new.goal, prompt: Text("What is it for?"), axis: .vertical).lineLimit(2...6)
+                HStack(spacing: 8) {
+                    Button("Cancel") { dismiss() }.secondaryButton().controlSize(.large)
+                    Button("Create") { create() }.mainButton().disabled(!ready || working)
+                }
                 #endif
             }
-            Section {
-                Picker("Tools and technologies", selection: $new.stack) {
-                    Text("Decide later").tag(Stack?.none)
-                    ForEach(library.stacks) { Text($0.name).tag(Optional($0)) }
-                }
-                Picker("Design system", selection: $new.design) {
-                    Text("Decide later").tag(SavedDesign?.none)
-                    ForEach(library.designs) { Text($0.name).tag(Optional($0)) }
-                }
-                Picker("Machine", selection: $new.environment) { ForEach(model.board.machines.filter { $0.state != "away" }) { Text($0.name).tag($0.environment) } }
-                Picker("Agent", selection: $new.agent) {
-                    ForEach(model.board.agents) { choice in
-                        ForEach(choice.models) { Text("\(agentName(choice.instanceId)): \($0.name)").tag(Optional(Agent(instanceId: choice.instanceId, model: $0.id))) }
-                    }
-                }
-            } footer: {
-                if let stack = new.stack { Text(stack.parts.map(\.value).joined(separator: ", ")) }
+            #if os(iOS)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Create") { create() }.disabled(!ready || working) }
             }
-            Section {
-                Toggle("Start building straight away", isOn: $new.start).disabled(new.goal.isEmpty)
-            } footer: {
-                Text("The Board creates the project in T3 Code and saves these choices in docs/project-setup.md. Claude Code, Codex and Antigravity read it when they start.")
-            }
-            Section("How you work") {
-                ForEach(library.decisions) { decision in
-                    Toggle(decision.title, isOn: Binding { new.decisions.contains(decision) } set: { on in
-                        if on { new.decisions.append(decision) } else { new.decisions.removeAll { $0.id == decision.id } }
-                    })
-                }
-            }
+            #endif
         }
+        #if os(macOS)
+        .frame(minWidth: 740, idealWidth: 820, minHeight: 540, idealHeight: 680)
+        #endif
+        .interactiveDismissDisabled(working)
         .onAppear {
             guard !filled else { return }
             filled = true
-            new.decisions = library.decisions.filter(\.on)
-            new.environment = model.board.machines.first?.environment ?? ""
-            new.agent = model.board.settings.chatAgent
+            if new.decisions.isEmpty { new.decisions = library.decisions.filter(\.on) }
+            if new.environment.isEmpty { new.environment = model.board.machines.first { $0.state != "away" }?.environment ?? "" }
+            if new.agent == nil { new.agent = model.board.settings.chatAgent }
         }
+    }
+
+    private func create() {
+        working = true
+        var project = new
+        if project.goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { project.start = false }
+        Task { if await model.attempt({ try await model.create(project) }) { dismiss() }; working = false }
     }
 }

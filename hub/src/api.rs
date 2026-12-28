@@ -103,6 +103,7 @@ fn handle(hub: &Arc<Hub>, mut request: Request) {
     let mut body = Vec::new();
     let too_large = request.as_reader().take(LARGEST + 1).read_to_end(&mut body).is_err() || body.len() as u64 > LARGEST;
     let method = request.method().clone();
+    let answer_write = method == Method::Post && path == "/v1/answer";
     let chief_write = method != Method::Get && path.starts_with("/v1/chief/");
     let (status, mut reply) = if from_page {
         (403, json!({ "error": "Not from a web page" }))
@@ -115,16 +116,21 @@ fn handle(hub: &Arc<Hub>, mut request: Request) {
     } else {
         hub.look();
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(hub, &method, path, query, body))) {
+        if answer_write {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(hub, body))) {
+                Ok(reply) => reply,
+                Err(_) => unclear_answer(),
+            }
+        } else { match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(hub, &method, path, query, body))) {
             Ok(Some(Ok(value))) => (200, value),
             Ok(Some(Err(error))) if chief_write && error == crate::chief::UNCERTAIN_WRITE =>
                 (503, json!({ "error": error, "outcome": "unclear" })),
             Ok(Some(Err(error))) => (400, json!({ "error": error })),
             Ok(None) => (404, json!({ "error": "Not found" })),
             Err(_) => (500, json!({ "error": "Something went wrong" })),
-        }
+        } }
     };
-    if chief_write && (400..500).contains(&status) { reply["outcome"] = json!("refused"); }
+    if (chief_write || answer_write) && (400..500).contains(&status) { reply["outcome"] = json!("refused"); }
     let kind = Header::from_bytes("Content-Type", "application/json").expect("a valid header");
     let _ = request.respond(Response::from_string(reply.to_string()).with_status_code(status).with_header(kind));
 }
@@ -147,6 +153,26 @@ struct Message {
     name: String,
 }
 
+fn unclear_answer() -> (u16, Value) {
+    (503, json!({ "error": "The Board could not confirm the answer. Open the chat to check.", "outcome": "unclear" }))
+}
+
+fn answer(hub: &Hub, body: Value) -> (u16, Value) {
+    let Ok(message) = serde_json::from_value::<Message>(body) else {
+        return (400, json!({ "error": "The answer could not be read" }));
+    };
+    let at = ThreadRef { environment: message.environment, thread: message.thread };
+    answer_reply(hub.answer(&at, &message.request, &message.answers))
+}
+
+fn answer_reply(result: Result<(), crate::chief::Delivery>) -> (u16, Value) {
+    match result {
+        Ok(()) => (200, json!({ "ok": true, "outcome": "done" })),
+        Err(crate::chief::Delivery::NotSent(error)) => (400, json!({ "error": error })),
+        Err(crate::chief::Delivery::Uncertain) => unclear_answer(),
+    }
+}
+
 fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) -> Option<Result<Value, String>> {
     let get = |name: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| decode(v)).unwrap_or_default();
     fn read<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, String> {
@@ -166,6 +192,7 @@ fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) 
         (Method::Get, "/v1/devices") => data(Ok(devices())),
         (Method::Put, "/v1/library") => done(read::<Library>(body).and_then(|l| store::save("library.json", &l))),
         (Method::Put, "/v1/settings") => done(read::<Settings>(body).and_then(|s| hub.change_settings(s))),
+        (Method::Patch, "/v1/settings") => done(hub.patch_settings(body)),
         (Method::Post, "/v1/projects") => done(read::<NewProject>(body).and_then(|p| hub.new_project(p))),
         (Method::Post, _) => {
             let m: Message = match read(body) { Ok(m) => m, Err(e) => return Some(Err(e)) };
@@ -177,7 +204,6 @@ fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) 
                 "/v1/forget" => done(forget(&m.with)),
                 "/v1/chat" => done(hub.say(&m.with, &m.text, &m.request, m.agent, m.fresh)),
                 "/v1/thread" => done(hub.send(&at, &m.text, &m.request)),
-                "/v1/answer" => done(hub.answer(&at, &m.request, &m.answers)),
                 "/v1/summary" => done(hub.summarise(&m.project)),
                 "/v1/design" => done(hub.read_design(&m.project)),
                 _ => return None,
@@ -190,6 +216,14 @@ fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_delivery_reports_uncertainty_as_unavailable() {
+        use crate::chief::Delivery;
+        assert_eq!(answer_reply(Err(Delivery::Uncertain)), unclear_answer());
+        assert_eq!(answer_reply(Err(Delivery::NotSent("closed".into()))).0, 400);
+        assert_eq!(answer_reply(Ok(())).1["outcome"], "done");
+    }
 
     #[test]
     fn compares_fingerprints() {

@@ -35,6 +35,7 @@ pub struct Hub {
     tried: Mutex<BTreeMap<String, u64>>,
     /// Held while a chat starts, so two quick messages never open two threads.
     starting: Mutex<()>,
+    answering: Mutex<()>,
     /// When an app last asked for something.
     looked: AtomicU64,
     loops: Mutex<Vec<std::thread::Thread>>,
@@ -61,6 +62,7 @@ struct Live {
     agents: Vec<AgentChoice>,
     last: HashMap<ThreadRef, (u64, String)>,
     questions: HashMap<ThreadRef, (String, Vec<Value>)>,
+    answers: u64,
     /// What a session's last reply asks the owner, when it ends with a question.
     asks: HashMap<ThreadRef, String>,
     updates: Vec<Update>,
@@ -150,6 +152,7 @@ impl Hub {
             saved: Mutex::new(store::load("board.json")),
             tried: Mutex::default(),
             starting: Mutex::new(()),
+            answering: Mutex::new(()),
             looked: AtomicU64::new(0),
             loops: Mutex::default(),
         }
@@ -274,11 +277,7 @@ impl Hub {
                 Err(_) => problem = format!("{name} is not answering. Showing what it last said."),
             }
         }
-        {
-            let mut live = self.live.lock().unwrap();
-            live.problem = problem;
-            live.at = now_ms();
-        }
+        self.live.lock().unwrap().problem = problem;
         self.note_work();
         self.read_last_words();
         self.read_steps();
@@ -368,30 +367,36 @@ impl Hub {
     }
 
     fn read_questions(&self) {
-        let asking: Vec<ThreadRef> = {
+        self.collect_questions(|at, action, request| {
+            let mut arguments = json!({ "action": action, "threadId": at.thread });
+            if let Some(request) = request { arguments["requestId"] = request.into(); }
+            self.call(&at.environment, "t3_pending_request", arguments)
+        });
+    }
+
+    fn collect_questions(&self, mut call: impl FnMut(&ThreadRef, &str, Option<&str>) -> Result<Value, t3::Error>) {
+        let asking: HashSet<ThreadRef> = {
             let live = self.live.lock().unwrap();
             live.threads.iter().flat_map(|(environment, threads)| {
                 threads.iter().filter(|t| t["waitingForInput"] == true).map(|t| ThreadRef { environment: environment.clone(), thread: text(&t["threadId"]) })
             }).collect()
         };
-        let mut found = HashMap::new();
+        self.live.lock().unwrap().questions.retain(|at, _| asking.contains(at));
         for at in asking {
-            if let Some(known) = self.live.lock().unwrap().questions.get(&at) {
-                found.insert(at, known.clone());
-                continue;
-            }
-            let ask = |action: &str, request: Option<&str>| {
-                let mut arguments = json!({ "action": action, "threadId": at.thread });
-                if let Some(request) = request { arguments["requestId"] = request.into(); }
-                self.call(&at.environment, "t3_pending_request", arguments).unwrap_or_default()
+            let (known, answers) = {
+                let live = self.live.lock().unwrap();
+                (live.questions.get(&at).cloned(), live.answers)
             };
-            let list = ask("list", None);
-            let Some(request) = find_key(&list, "requestId").and_then(Value::as_str) else { continue };
-            let detail = ask("read", Some(request));
-            let questions = find_key(&detail, "questions").and_then(Value::as_array).cloned().unwrap_or_default();
-            found.insert(at.clone(), (request.to_owned(), questions));
+            let found = pending_question(known, |action, request| call(&at, action, request));
+            let mut live = self.live.lock().unwrap();
+            match found {
+                Ok(Some(question)) if live.answers == answers => { live.questions.insert(at, question); }
+                Ok(None) if live.answers == answers => { live.questions.remove(&at); }
+                _ => {}
+            }
         }
-        self.live.lock().unwrap().questions = found;
+        // Also after a failed read: one machine that is away must not hold up the whole picture.
+        self.live.lock().unwrap().at = now_ms();
     }
 
     fn read_machines(&self) {
@@ -601,13 +606,24 @@ impl Hub {
     }
 
     pub fn change_settings(&self, new: Settings) -> Result<(), String> {
+        self.update_settings(|config| {
+            if let Some(agent) = new.chat_agent { config.chat_agent = agent; }
+            if ["claude", "codex", "antigravity"].contains(&new.summary_agent.as_str()) { config.summary_agent = new.summary_agent; }
+            config.auto_summaries = new.auto_summaries;
+            Ok(())
+        })
+    }
+
+    pub fn patch_settings(&self, patch: Value) -> Result<(), String> {
+        self.update_settings(|config| apply_settings_patch(config, patch))
+    }
+
+    fn update_settings(&self, change: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<(), String> {
         let root = store::home();
         let lock = store::lock_file(&root, "config.lock")?;
         lock.lock().map_err(|_| "Could not lock the Board settings")?;
         let mut config: Config = store::read_in(&root, "config.json")?;
-        if let Some(agent) = new.chat_agent { config.chat_agent = agent; }
-        if ["claude", "codex", "antigravity"].contains(&new.summary_agent.as_str()) { config.summary_agent = new.summary_agent; }
-        config.auto_summaries = new.auto_summaries;
+        change(&mut config)?;
         store::save_in(&root, "config.json", &config)?;
         *self.config.write().unwrap() = config;
         Ok(())
@@ -732,10 +748,22 @@ impl Hub {
         Ok(find_key(&opened, "threadId").and_then(Value::as_str).ok_or("T3 Code did not open a thread")?.to_owned())
     }
 
-    pub fn answer(&self, at: &ThreadRef, request: &str, answers: &Value) -> Result<(), String> {
-        self.call(&at.environment, "t3_pending_request", json!({ "action": "respond", "threadId": at.thread, "requestId": request, "answers": answers }))?;
-        self.live.lock().unwrap().questions.remove(at);
-        Ok(())
+    pub fn answer(&self, at: &ThreadRef, request: &str, answers: &Value) -> Result<(), chief::Delivery> {
+        use chief::Delivery::NotSent;
+        if at.thread.is_empty() || request.is_empty() || !answers.is_object() {
+            return Err(NotSent("The question and its answers are required".into()));
+        }
+        let _answering = self.answering.lock().unwrap();
+        let mut args = json!({ "action": "respond", "threadId": at.thread, "requestId": request, "answers": answers });
+        if !at.environment.is_empty() { args["environmentId"] = at.environment.clone().into(); }
+        let result = answer_result(self.t3.call_once("t3_pending_request", args));
+        let mut live = self.live.lock().unwrap();
+        live.answers += 1;
+        if (result.is_ok() || matches!(&result, Err(NotSent(reason)) if reason == ANSWERED))
+            && live.questions.get(at).is_some_and(|(id, _)| id == request) {
+            live.questions.remove(at);
+        }
+        result
     }
 
     fn project(&self, id: &str) -> Result<Project, String> {
@@ -1016,6 +1044,53 @@ fn group_projects(live: &Live, moved: &BTreeMap<String, String>) -> Vec<Project>
     projects
 }
 
+fn apply_settings_patch(config: &mut Config, patch: Value) -> Result<(), String> {
+    let Value::Object(fields) = patch else { return Err("Send one Board setting".into()) };
+    if fields.len() != 1 { return Err("Send one Board setting".into()); }
+    let (key, value) = fields.into_iter().next().unwrap();
+    match key.as_str() {
+        "chatAgent" => config.chat_agent = serde_json::from_value(value).map_err(|_| "Choose a chat agent")?,
+        "summaryAgent" => config.summary_agent = value.as_str().filter(|s| ["claude", "codex", "antigravity"].contains(s))
+            .ok_or("Choose a summary agent")?.into(),
+        "autoSummaries" => config.auto_summaries = value.as_bool().ok_or("Choose whether to keep summaries up to date")?,
+        _ => return Err("Unknown Board setting".into()),
+    }
+    Ok(())
+}
+
+const ANSWERED: &str = "This question was already answered. Open the chat to see.";
+
+fn answer_result(result: Result<Value, t3::Error>) -> Result<(), chief::Delivery> {
+    use chief::Delivery::{NotSent, Uncertain};
+    let Err(error) = result else { return Ok(()) };
+    let reason = error.to_string();
+    let reason = reason.strip_prefix("t3_pending_request: ").unwrap_or(&reason);
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("user-input request was already answered")
+        || (lower.contains("request") && lower.contains("is no longer pending")) {
+        Err(NotSent(ANSWERED.into()))
+    } else if reason == "HTTP 404 from T3 Code" {
+        Err(NotSent("T3 Code forgot its connection. Try answering again.".into()))
+    } else if error.refused_delivery() {
+        Err(NotSent(reason.into()))
+    } else {
+        Err(Uncertain)
+    }
+}
+
+fn pending_question(
+    known: Option<(String, Vec<Value>)>,
+    mut call: impl FnMut(&str, Option<&str>) -> Result<Value, t3::Error>,
+) -> Result<Option<(String, Vec<Value>)>, t3::Error> {
+    let list = call("list", None)?;
+    let Some(request) = find_key(&list, "requestId").and_then(Value::as_str) else { return Ok(None) };
+    if known.as_ref().is_some_and(|(id, _)| id == request) { return Ok(known); }
+    let detail = call("read", Some(request))?;
+    let questions = find_key(&detail, "questions").and_then(Value::as_array).filter(|list| !list.is_empty())
+        .ok_or_else(|| t3::Error::Other("Could not read the question".into()))?;
+    Ok(Some((request.into(), questions.clone())))
+}
+
 /// Looks for a key anywhere in an answer, so small changes in T3 Code don't break the Board.
 fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
@@ -1135,6 +1210,122 @@ How to work:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_hub(access: T3Access) -> Hub {
+        Hub {
+            config: RwLock::default(), chief: chief::Chief::new(std::env::temp_dir()), t3: T3::new(access.clone()), access,
+            live: Mutex::default(), saved: Mutex::default(), tried: Mutex::default(), starting: Mutex::default(),
+            answering: Mutex::default(), looked: AtomicU64::default(), loops: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn a_settings_patch_changes_only_one_field() {
+        let mut config = Config::default();
+        apply_settings_patch(&mut config, json!({ "autoSummaries": false })).unwrap();
+        apply_settings_patch(&mut config, json!({ "chatAgent": { "instanceId": "codexAgent", "model": "fixture" } })).unwrap();
+        assert_eq!(config.chat_agent.model, "fixture");
+        assert!(!config.auto_summaries);
+        for invalid in [json!({}), json!({ "unknown": true }), json!({ "autoSummaries": true, "summaryAgent": "codex" }),
+            json!({ "autoSummaries": 1 }), json!({ "chatAgent": null })] {
+            assert!(apply_settings_patch(&mut config, invalid).is_err());
+            assert!(!config.auto_summaries);
+        }
+    }
+
+    #[test]
+    fn t3_refuses_a_second_different_answer() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let access = T3Access { url: format!("http://{}", server.server_addr()), token: "fixture".into(), ..Default::default() };
+        let peer = std::thread::spawn(move || {
+            for (method, answer) in [
+                ("initialize", None), ("notifications/initialized", None),
+                ("tools/call", Some("Publish")), ("tools/call", Some("Wait")),
+            ] {
+                let mut request = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert_eq!(body["method"], method);
+                let reply = match answer {
+                    Some(answer) => {
+                        assert_eq!(body["params"]["name"], "t3_pending_request");
+                        let args = &body["params"]["arguments"];
+                        assert_eq!(args["action"], "respond");
+                        assert_eq!(args["requestId"], "r");
+                        assert_eq!(args["answers"]["q"], answer);
+                        if answer == "Publish" { json!({ "structuredContent": { "ok": true } }) }
+                        else { json!({ "isError": true, "content": [{ "text": "The user-input request was already answered." }] }) }
+                    }
+                    None => json!({}),
+                };
+                request.respond(tiny_http::Response::from_string(json!({ "result": reply }).to_string())).unwrap();
+            }
+        });
+        let hub = Arc::new(fixture_hub(access));
+        let at = ThreadRef { environment: "e".into(), thread: "t".into() };
+        {
+            let mut live = hub.live.lock().unwrap();
+            live.threads.insert("e".into(), vec![json!({ "threadId": "t", "waitingForInput": true })]);
+            live.questions.insert(at.clone(), ("r".into(), vec![json!({ "question": "Publish?" })]));
+        }
+        let (reading, list_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let collector = Arc::clone(&hub);
+        let poll = std::thread::spawn(move || {
+            collector.collect_questions(|_, action, _| {
+                assert_eq!(action, "list");
+                reading.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(json!({ "requests": [{ "requestId": "r" }] }))
+            });
+        });
+        list_started.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(hub.answer(&at, "r", &json!({ "q": "Publish" })).is_ok());
+        release.send(()).unwrap();
+        poll.join().unwrap();
+        assert!(hub.live.lock().unwrap().questions.is_empty());
+        assert!(matches!(hub.answer(&at, "r", &json!({ "q": "Wait" })),
+            Err(chief::Delivery::NotSent(reason)) if reason == ANSWERED));
+        peer.join().unwrap();
+        assert!(matches!(answer_result(Err(t3::Error::Refused("Request r is no longer pending".into()))),
+            Err(chief::Delivery::NotSent(reason)) if reason == ANSWERED));
+    }
+
+    #[test]
+    fn question_poll_keeps_the_last_good_read_and_retries_incomplete_details() {
+        let hub = fixture_hub(T3Access::default());
+        let at = ThreadRef { environment: "e".into(), thread: "t".into() };
+        hub.live.lock().unwrap().threads.insert("e".into(), vec![json!({ "threadId": "t", "waitingForInput": true })]);
+        let unavailable = || t3::Error::Other("Timed out".into());
+        hub.collect_questions(|_, _, _| {
+            assert_eq!(hub.live.lock().unwrap().at, 0);
+            Err(unavailable())
+        });
+        assert!(hub.live.lock().unwrap().at > 0);
+        hub.collect_questions(|_, action, _| match action {
+            "list" => Ok(json!({ "requests": [{ "requestId": "r1" }] })),
+            _ => Ok(json!({ "questions": [{ "question": "Earlier" }] })),
+        });
+        let known = ("r1".into(), vec![json!({ "question": "Earlier" })]);
+        hub.collect_questions(|_, _, _| Err(unavailable()));
+        assert_eq!(hub.live.lock().unwrap().questions.get(&at), Some(&known));
+        for result in [Err(unavailable()), Ok(json!({ "questions": [] }))] {
+            hub.collect_questions(|_, action, request| match action {
+                "list" => Ok(json!({ "requests": [{ "requestId": "r2" }] })),
+                _ => { assert_eq!(request, Some("r2")); result.clone() }
+            });
+            assert_eq!(hub.live.lock().unwrap().questions.get(&at), Some(&known));
+        }
+        hub.collect_questions(|_, action, request| match action {
+            "list" => Ok(json!({ "requests": [{ "requestId": "r2" }] })),
+            _ => { assert_eq!(request, Some("r2")); Ok(json!({ "questions": [{ "question": "Current" }] })) }
+        });
+        assert_eq!(hub.live.lock().unwrap().questions.get(&at), Some(&("r2".into(), vec![json!({ "question": "Current" })])));
+        hub.collect_questions(|_, action, _| {
+            assert_eq!(action, "list");
+            Ok(json!({ "requests": [] }))
+        });
+        assert!(hub.live.lock().unwrap().questions.is_empty());
+    }
 
     #[test]
     fn project_summary_cost_is_counted_by_day_and_month() {

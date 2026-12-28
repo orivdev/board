@@ -55,7 +55,7 @@ struct ChiefSnapshot: Decodable, Sendable {
     var revisionProtocol: Int
 
     var waiting: Int { suggestions.count { $0.status == "waiting" } + notesToCheck.count }
-    var payer: String { whoPays == "key" ? "Your Claude API credits" : "Your Claude plan" }
+    var payer: String { whoPays == "key" ? "Your Claude API key" : "Your Claude plan" }
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)
@@ -173,7 +173,7 @@ struct ChiefAnswer: Decodable, Sendable {
     }
 }
 
-struct ChiefSite: Codable, Sendable {
+struct ChiefSite: Codable, Equatable, Sendable {
     var project = ""
     var url = ""
     var about = ""
@@ -198,6 +198,21 @@ struct ChiefConfiguration: Codable, Sendable {
     var dailyDollars = 2.0
     var runDollars = 0.6
     var sites: [ChiefSite] = []
+
+    struct Schedule: Encodable, Equatable {
+        var briefAt: String
+        var thinkAt: [String]
+        var quiet: [String]
+        var dailyRuns: Int
+        var dailyDollars: Double
+        var runDollars: Double
+        var sites: [ChiefSite]
+    }
+
+    var schedule: Schedule {
+        Schedule(briefAt: briefAt, thinkAt: thinkAt, quiet: quiet, dailyRuns: dailyRuns,
+            dailyDollars: dailyDollars, runDollars: runDollars, sites: sites)
+    }
 
     init() {}
 
@@ -278,6 +293,14 @@ struct ChiefReply: Decodable, Sendable {
     var unresolved: Bool { status.hasPrefix("mayHave") }
     var known: Bool { !unresolved && (ok != nil || ["approved", "declined", "waiting"].contains(status)) }
     var outcome: ChiefOutcome?
+
+    func confirmation(for shown: ChiefSuggestion) -> String? {
+        switch status {
+        case "approved": shown.message ? "Sent to chat." : "Added to tasks."
+        case "declined": "Declined: \(shown.title)."
+        default: nil
+        }
+    }
 
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)

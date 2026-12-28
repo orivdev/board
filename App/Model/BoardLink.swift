@@ -8,6 +8,8 @@ struct BoardError: LocalizedError, Sendable {
     var outcome: ChiefOutcome?
     var errorDescription: String? { text }
     var refused: Bool { status.map { (400..<500).contains($0) && ![408, 425, 429].contains($0) } ?? false }
+    var finalHubReply: Bool { (status == 200 || refused) && outcome?.terminal == true }
+    static let questionAnswered = "This question was already answered. Open the chat to see."
     static let unclearStatus = 504
     static let updateChief = "Update the Board to use this"
     static let chiefOff = "Switch on the Chief first"
@@ -76,7 +78,12 @@ struct DirectLink: BoardLink {
                 (data, response) = try await URLSession.shared.data(for: request)
             }
         } catch let error as URLError where error.code != .cancelled {
-            throw BoardError(text: "The Board isn't answering")
+            switch error.code {
+            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                throw BoardError(text: "Couldn't connect to the Board", outcome: .refused)
+            default:
+                throw BoardError(text: "The Board isn't answering")
+            }
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
@@ -109,7 +116,15 @@ enum Keychain {
 
     #if DEBUG
     /// Test runs keep the key in memory, so they never touch the keychain.
-    private static let testing = ProcessInfo.processInfo.environment["ORIV_BOARD_PICTURES"] != nil
+    private static let testing: Bool = {
+        let process = ProcessInfo.processInfo
+        return process.environment["ORIV_BOARD_PICTURES"] != nil ||
+            process.environment["ORIV_BOARD_HEADLESS_TEST"] == "1" ||
+            process.environment["XCTestConfigurationFilePath"] != nil ||
+            process.environment["XCTestBundlePath"] != nil ||
+            process.environment["ORIV_BOARD_SAMPLE_STATE"] != nil ||
+            process.arguments.contains("-sample") || process.arguments.contains("-unpaired-sample")
+    }()
     nonisolated(unsafe) private static var forNow: String?
     #endif
 

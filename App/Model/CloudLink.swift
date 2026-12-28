@@ -39,19 +39,35 @@ struct CloudLink: BoardLink {
 
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
         try ChiefKeyRoute.allowRelay(path)
-        let database = try await Cloud.ready()
+        let database: CKDatabase
+        let packed: Data
+        do {
+            database = try await Cloud.ready()
+            packed = try Cloud.pack(body ?? Data())
+        } catch {
+            throw BoardError(text: error.localizedDescription, outcome: .refused)
+        }
         let id = UUID().uuidString
         let request = CKRecord(recordType: Cloud.request, recordID: CKRecord.ID(recordName: "request-\(id)", zoneID: Cloud.zone.zoneID))
         request.encryptedValues["method"] = method
         request.encryptedValues["path"] = path
         request.encryptedValues["key"] = key
-        request.encryptedValues["body"] = try Cloud.pack(body ?? Data())
+        request.encryptedValues["body"] = packed
         do {
             _ = try await database.save(request)
         } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
-            throw BoardError(text: "No Mac is passing messages on yet. On a Mac that reaches the Board, switch on Settings, iCloud link.")
+            throw BoardError(text: "No Mac is passing messages on yet. On a Mac that reaches the Board, switch on Settings, iCloud link.", outcome: .refused)
         } catch let error as CKError {
-            throw BoardError(text: error.code == .networkUnavailable || error.code == .networkFailure ? "You're offline" : "iCloud did not take the request")
+            switch error.code {
+            case .notAuthenticated:
+                throw BoardError(text: "Sign in to iCloud in Settings first", outcome: .refused)
+            case .networkUnavailable:
+                throw BoardError(text: "You're offline", outcome: .refused)
+            case .permissionFailure, .quotaExceeded, .invalidArguments, .serverRejectedRequest:
+                throw BoardError(text: "iCloud refused the request: \(error.localizedDescription)", outcome: .refused)
+            default:
+                throw BoardError(text: "iCloud did not confirm the request", outcome: .unclear)
+            }
         }
         let answer = CKRecord.ID(recordName: "reply-\(id)", zoneID: Cloud.zone.zoneID)
         let started = ContinuousClock.now
