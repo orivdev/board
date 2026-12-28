@@ -65,6 +65,7 @@ private actor ChiefFixtureLink: BoardLink {
         }
         requests.append(try JSONDecoder().decode([String: String].self, from: body ?? Data()))
         let status = responses.isEmpty ? 200 : responses.removeFirst()
+        if status == 0 { throw BoardError(text: "You're offline", outcome: .refused) }
         if status != 200 {
             throw BoardError(text: status == 409 ? BoardError.changed : "Unclear", status: status,
                              outcome: status == 409 ? .refused : nil)
@@ -101,7 +102,7 @@ extension ChiefTests {
     @Test func retriesReuseTheRequestIdAfterRestartAndRefreshOnceAfterSuccess() async throws {
         let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage) }
-        let link = ChiefFixtureLink([400, 504, 200, 200])
+        let link = ChiefFixtureLink([400, 504, 0, 200, 200])
         let beforeRestart = BoardModel(testLink: link, address: "fixture", storage: storage)
         await #expect(throws: BoardError.self) { try await beforeRestart.askChief("What moved?") }
         let stored = try String(contentsOf: storage.appending(path: "chief-requests.json"), encoding: .utf8)
@@ -109,15 +110,15 @@ extension ChiefTests {
         #expect(await link.snapshots == 0)
         let reopened = BoardModel(testLink: link, address: "fixture", storage: storage)
         await #expect(throws: BoardError.self) { try await reopened.askChief("What moved?") }
+        await #expect(throws: BoardError.self) { try await reopened.askChief("What moved?") }
         try await reopened.askChief("What moved?")
         #expect(await link.snapshots == 1)
         try await reopened.askChief("What moved?")
         #expect(await link.snapshots == 2)
         let ids = await link.requests.compactMap { $0["request"] }
-        #expect(ids.count == 4)
-        #expect(ids[0] == ids[1])
-        #expect(ids[1] == ids[2])
-        #expect(ids[2] != ids[3])
+        #expect(ids.count == 5)
+        #expect(Set(ids.prefix(4)).count == 1)
+        #expect(ids.first != ids.last)
     }
 
     @Test func keepAllSendsOnlyTheShownRevisionsAndRefreshesOnceOnAStaleNote() async throws {

@@ -134,8 +134,14 @@ struct SettingsView: View {
                 boardSection
             }
         }
+        .onAppear { model.settingsVisible = true }
+        .onDisappear { model.settingsVisible = false }
         .toolbar {
-            if isSheet { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            if isSheet {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { model.settingsVisible = false; dismiss() }
+                }
+            }
         }
         .confirmationDialog("Disconnect this device?", isPresented: $leaving) {
             Button("Disconnect", role: .destructive) { if isSheet { dismiss() }; model.disconnect() }

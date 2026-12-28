@@ -2,11 +2,14 @@ import OrivDesign
 import SwiftUI
 
 struct ChiefTodayCard: View {
+    @Environment(BoardModel.self) private var model
     let chief: ChiefSnapshot
     @State private var width: CGFloat = 0
 
     var body: some View {
-        if chief.on {
+        if model.chiefSwitchUnconfirmed {
+            AlertBanner(text: BoardModel.chiefSwitchWaiting)
+        } else if chief.on {
             let summary = chief.brief?.headline?.text ?? "Your brief is on its way."
             let countText = chief.waiting == 0 ? "Nothing to check" : "\(chief.waiting) \(chief.waiting == 1 ? "suggestion" : "suggestions")"
             NavigationLink(value: Spot.chief) {
@@ -74,7 +77,9 @@ struct ChiefView: View {
         if let chief = model.board.chief {
             Screen(title: "Chief of staff", topNote: topNote(chief)) {
                 ProblemBar()
-                if !chief.on {
+                if model.chiefSwitchUnconfirmed {
+                    AlertBanner(text: BoardModel.chiefSwitchWaiting)
+                } else if !chief.on {
                     off(chief)
                 } else {
                     if !chief.lastProblem.isEmpty { AlertBanner(text: failureText(chief)) }
@@ -110,21 +115,24 @@ struct ChiefView: View {
     }
 
     private func topNote(_ chief: ChiefSnapshot) -> String? {
+        if model.chiefSwitchUnconfirmed { return nil }
         if !chief.on { return "Off" }
         return nextLine(chief)
     }
 
     @ViewBuilder private func headerMeta(_ chief: ChiefSnapshot) -> some View {
         #if os(macOS)
-        HStack(spacing: 14) {
-            if !chief.on {
-                Text("Off")
-            } else {
-                if let at = chief.brief?.at, at > 0 { Text("Written \(Look.clock(at.date))") }
-                if let next = nextLine(chief) { Text(next) }
+        if !model.chiefSwitchUnconfirmed {
+            HStack(spacing: 14) {
+                if !chief.on {
+                    Text("Off")
+                } else {
+                    if let at = chief.brief?.at, at > 0 { Text("Written \(Look.clock(at.date))") }
+                    if let next = nextLine(chief) { Text(next) }
+                }
             }
+            .font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink3).monospacedDigit().padding(.top, 6)
         }
-        .font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink3).monospacedDigit().padding(.top, 6)
         #else
         EmptyView()
         #endif
@@ -187,8 +195,7 @@ struct ChiefView: View {
         changing = true
         Task {
             _ = await model.attempt(refreshAfter: false) {
-                let reply = try await model.chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": true])
-                if reply.ok != true { throw BoardError(text: "The Board did not confirm the change") }
+                try await model.setChiefEnabled(true)
             }
             changing = false
         }

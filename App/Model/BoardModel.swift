@@ -48,8 +48,9 @@ final class BoardModel {
     private var nextSettings: [BoardSettings.Change] = []
     private var settingsInFlight: BoardSettings.Change?
     private(set) var settingsProblem: String?
+    @ObservationIgnored var settingsVisible = false
     var chiefSettingsDirty = false
-    private(set) var chiefSwitchUnclear = false
+    private(set) var chiefSwitchUnconfirmed = false
     var useAppLock: Bool {
         get { access(keyPath: \.useAppLock); return !isolated && (UserDefaults.standard.object(forKey: "lock") as? Bool ?? true) }
         set {
@@ -253,8 +254,9 @@ final class BoardModel {
         nextSettings.removeAll()
         settingsInFlight = nil
         settingsProblem = nil
+        settingsVisible = false
         chiefSettingsDirty = false
-        chiefSwitchUnclear = false
+        chiefSwitchUnconfirmed = false
         problem = nil
         notice = nil
         try? FileManager.default.removeItem(at: cache)
@@ -307,11 +309,15 @@ final class BoardModel {
             let data = try await link.call("GET", "/v1/snapshot", body: nil)
             guard connected == connection, number == refreshNumber else { return }
             var latest = try JSONDecoder().decode(Snapshot.self, from: data)
+            guard latest.at > 0 else {
+                problem = latest.problem.isEmpty ? nil : latest.problem
+                return
+            }
             let reported = Set(latest.needs.map(Self.answerKey))
             let saved = (try? cacheSnapshot(data, needs: latest.needs)) != nil
             latest.needs.removeAll { answeredRequests.contains(Self.answerKey($0)) }
             board = latest
-            chiefSwitchUnclear = false
+            if latest.chief != nil { chiefSwitchUnconfirmed = false }
             if saved {
                 let settled = uncertainAnswers.subtracting(reported.subtracting(answeredRequests)).subtracting(sending)
                 if !settled.isEmpty, (try? recordAnswers(removing: settled)) != nil { uncertainAnswers.subtract(settled) }
@@ -416,7 +422,7 @@ final class BoardModel {
         do {
             raw = try await link.call(method, path, body: JSONSerialization.data(withJSONObject: payload))
         } catch let error as BoardError {
-            if error.outcome?.terminal == true { try? ledger.resolve(fingerprint, id: id) }
+            if error.finalHubReply { try? ledger.resolve(fingerprint, id: id) }
             guard connected == connection else { throw CancellationError() }
             if refreshAfter && error.text == BoardError.changed { await refreshChief() }
             throw error
@@ -433,20 +439,24 @@ final class BoardModel {
         return result
     }
 
+    static let chiefSwitchWaiting = "Waiting for the Board to confirm"
+
     func setChiefEnabled(_ on: Bool) async throws {
         let connected = connection
+        var refusal: BoardError?
         do {
             let reply = try await chiefWrite(ChiefReply.self, "/v1/chief/settings", method: "PUT", body: ["on": on], refreshAfter: false)
-            guard reply.ok == true else {
-                throw BoardError(text: reply.reason.isEmpty ? "The Board could not confirm the change" : reply.reason, outcome: reply.outcome)
+            if reply.ok != true, reply.outcome == .refused {
+                refusal = BoardError(text: reply.reason.isEmpty ? "The Board refused the change" : reply.reason)
             }
         } catch {
             guard connected == connection else { throw CancellationError() }
-            let refusal = error as? BoardError
-            if refusal?.outcome == .refused || refusal?.refused == true { throw error }
-            chiefSwitchUnclear = true
+            if let error = error as? BoardError, error.outcome == .refused || error.refused { refusal = error }
         }
+        chiefSwitchUnconfirmed = true
         await refreshChief()
+        guard connected == connection else { throw CancellationError() }
+        if let refusal { throw refusal }
     }
 
     @discardableResult
@@ -543,6 +553,7 @@ final class BoardModel {
         #if DEBUG
         if sampleMode { throw BoardError(text: "Key changes are unavailable in sample mode") }
         #endif
+        let connected = connection
         let path = ChiefKeyRoute.path
         let ledger = chiefRequests
         let fingerprint = try ledger.fingerprint(board: address, method: key == nil ? "DELETE" : "PUT", path: path, body: Data((key ?? "").utf8))
@@ -550,11 +561,14 @@ final class BoardModel {
         do {
             let outcome = try await Self.sendClaudeKey(key, through: link, request: id)
             if outcome?.terminal == true { try? ledger.resolve(fingerprint, id: id) }
+            guard connected == connection else { throw CancellationError() }
             await refresh()
-        } catch let error as BoardError {
-            if error.outcome?.terminal == true { try? ledger.resolve(fingerprint, id: id) }
+        } catch {
+            if let error = error as? BoardError, error.finalHubReply { try? ledger.resolve(fingerprint, id: id) }
+            guard connected == connection else { throw CancellationError() }
             throw error
         }
+        guard connected == connection else { throw CancellationError() }
     }
 
     /// Only a direct Mac connection can send a key. The key stays in the request body.
@@ -793,7 +807,11 @@ final class BoardModel {
             if let boardError = error as? BoardError,
                boardError.outcome == .refused || (boardError.outcome == nil && boardError.refused && boardError.status != 400) {
                 try? recordAnswers(removing: [key])
-                answerProblems[key] = boardError.localizedDescription
+                if boardError.text == BoardError.questionAnswered || !currentQuestion(need) {
+                    answerNotice = boardError.text
+                } else {
+                    answerProblems[key] = boardError.text
+                }
             } else {
                 uncertainAnswers.insert(key)
             }
@@ -872,10 +890,8 @@ final class BoardModel {
             while connected == connection, !nextSettings.isEmpty {
                 let next = nextSettings.removeFirst()
                 settingsInFlight = next
-                var latest = board.settings
-                next.apply(to: &latest)
                 do {
-                    try await send("PUT", "/v1/settings", latest)
+                    try await send("PATCH", "/v1/settings", next)
                     guard connected == connection else { return }
                     refreshNumber += 1
                     next.apply(to: &board.settings)
@@ -883,7 +899,8 @@ final class BoardModel {
                 } catch {
                     guard connected == connection else { return }
                     settingsInFlight = nil
-                    settingsProblem = error.localizedDescription
+                    let message = (error as? BoardError)?.status == 404 ? "Update the Board first." : error.localizedDescription
+                    if settingsVisible { settingsProblem = message } else { notice = message }
                     await refresh()
                 }
             }

@@ -8,6 +8,8 @@ struct BoardError: LocalizedError, Sendable {
     var outcome: ChiefOutcome?
     var errorDescription: String? { text }
     var refused: Bool { status.map { (400..<500).contains($0) && ![408, 425, 429].contains($0) } ?? false }
+    var finalHubReply: Bool { (status == 200 || refused) && outcome?.terminal == true }
+    static let questionAnswered = "This question was already answered. Open the chat to see."
     static let unclearStatus = 504
     static let updateChief = "Update the Board to use this"
     static let chiefOff = "Switch on the Chief first"

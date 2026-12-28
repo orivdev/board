@@ -114,8 +114,8 @@ struct ChiefSettingsView: View {
                     isOn: Binding { model.chiefEnabled } set: { toggleOn($0) },
                     disabled: sending
                 )
-                if model.chiefSwitchUnclear {
-                    Text("The Board hasn't confirmed this change yet.").font(Look.secondary).foregroundStyle(Look.warn)
+                if model.chiefSwitchUnconfirmed {
+                    Text(BoardModel.chiefSwitchWaiting).font(Look.secondary).foregroundStyle(Look.warn)
                 }
                 LabeledRow("Who pays", value: chief.payer)
                 LabeledRow("Today", value: "\(chief.runsToday) of \(chief.dailyRuns) checks, \(chiefCost(chief.dollarsToday))")
@@ -374,6 +374,7 @@ private struct ChiefKeySettings: View {
         Task {
             defer { waiting = false }
             do { try await model.changeClaudeKey(value); changed = value == nil ? "Key removed." : "Key saved." }
+            catch is CancellationError {}
             catch { model.notice = error.localizedDescription }
         }
     }

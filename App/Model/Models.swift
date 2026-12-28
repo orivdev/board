@@ -238,7 +238,7 @@ struct Agent: Codable, Hashable, Sendable {
 }
 
 struct BoardSettings: Codable, Equatable, Sendable {
-    enum Change {
+    enum Change: Encodable {
         case chatAgent(Agent?), summaryAgent(String), autoSummaries(Bool)
 
         var field: PartialKeyPath<BoardSettings> {
@@ -246,6 +246,17 @@ struct BoardSettings: Codable, Equatable, Sendable {
             case .chatAgent: \.chatAgent
             case .summaryAgent: \.summaryAgent
             case .autoSummaries: \.autoSummaries
+            }
+        }
+
+        private enum CodingKeys: String, CodingKey { case chatAgent, summaryAgent, autoSummaries }
+
+        func encode(to encoder: any Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            switch self {
+            case .chatAgent(let value): try fields.encode(value, forKey: .chatAgent)
+            case .summaryAgent(let value): try fields.encode(value, forKey: .summaryAgent)
+            case .autoSummaries(let value): try fields.encode(value, forKey: .autoSummaries)
             }
         }
 

@@ -396,9 +396,16 @@ import Testing
         #expect(model.isUncertainAnswer(need))
         #expect(BoardModel(testLink: link, address: "fixture", storage: storage).isUncertainAnswer(need))
 
-        let newer = Task { await model.refresh() }
+        let starting = Task { await model.refresh() }
         await waitUntil { await link.started == 3 }
-        await link.reply(3, hub: "")
+        await link.reply(3, data: Data(#"{"at":0,"needs":[]}"#.utf8))
+        await starting.value
+        #expect(model.visibleNeeds.first?.identity == need.identity)
+        #expect(BoardModel(testLink: link, address: "fixture", storage: storage).isUncertainAnswer(need))
+
+        let newer = Task { await model.refresh() }
+        await waitUntil { await link.started == 4 }
+        await link.reply(4, hub: "")
         await newer.value
         #expect(!model.isUncertainAnswer(need))
         #expect(!BoardModel(testLink: link, address: "fixture", storage: storage).isUncertainAnswer(need))
@@ -410,7 +417,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: storage) }
         let model = BoardModel(testLink: link, address: "fixture", storage: storage)
         let need = makeNeed(request: "req-1", options: [Question.Option(label: "Publish"), Question.Option(label: "Wait")])
-        let fixture = try JSONSerialization.data(withJSONObject: ["needs": JSONSerialization.jsonObject(with: JSONEncoder().encode([need]))])
+        let fixture = try JSONSerialization.data(withJSONObject: ["at": 1, "needs": JSONSerialization.jsonObject(with: JSONEncoder().encode([need]))])
         let refresh = Task { await model.refresh() }
         await waitUntil { await link.started == 1 }
         await link.reply(1, data: fixture)
@@ -487,6 +494,7 @@ import Testing
         let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage) }
         let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        model.settingsVisible = true
         model.saveLatestSettings(.autoSummaries(true))
         await waitUntil { await link.choices == [true] }
         await link.refuse(1)
@@ -494,7 +502,79 @@ import Testing
         await link.reply(2, hub: "Fixture")
         await waitUntil { model.settingsProblem != nil }
         #expect(model.settingsProblem == "Settings were refused")
+        #expect(model.notice == nil)
         #expect(!model.displayedSettings.autoSummaries)
+    }
+
+    @Test func settingsPatchSendsOnlyItsFieldAndSurfacesA404AfterClosing() async throws {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        var board = Snapshot()
+        board.settings.autoSummaries = true
+        model.setSampleBoard(board)
+        model.settingsVisible = true
+        model.saveLatestSettings(.summaryAgent("codex"))
+        await waitUntil { await link.started == 1 }
+        let requests = await link.settingsRequests
+        let patch = try #require(requests.first)
+        #expect(patch.method == "PATCH")
+        #expect(try JSONDecoder().decode([String: String].self, from: patch.body) == ["summaryAgent": "codex"])
+        model.settingsVisible = false
+        await link.fail(1, BoardError(text: "Not found", status: 404))
+        await waitUntil { await link.started == 2 }
+        #expect(model.notice == "Update the Board first.")
+        #expect(model.settingsProblem == nil)
+        #expect(await link.settingsRequests.count == 1)
+        await link.reply(2, hub: "Fixture")
+    }
+
+    @Test func confirmedChiefWriteWaitsForAPostWriteSnapshot() async throws {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let off = Data(#"{"at":1,"chief":{"on":false}}"#.utf8)
+        model.setSampleBoard(try JSONDecoder().decode(Snapshot.self, from: off))
+        let changed = Task { try await model.setChiefEnabled(true) }
+        await waitUntil { await link.started == 1 }
+        let stale = Task { await model.refresh() }
+        await waitUntil { await link.started == 2 }
+        await link.reply(1, data: Data(#"{"ok":true,"outcome":"done"}"#.utf8))
+        await waitUntil { await link.started == 3 }
+        #expect(model.chiefSwitchUnconfirmed)
+        await link.reply(2, data: off)
+        await stale.value
+        await link.fail(3, BoardError(text: "No snapshot"))
+        try await changed.value
+        #expect(!model.chiefEnabled)
+        #expect(model.chiefSwitchUnconfirmed)
+        let refresh = Task { await model.refresh() }
+        await waitUntil { await link.started == 4 }
+        await link.reply(4, data: Data(#"{"at":2,"chief":{"on":true}}"#.utf8))
+        await refresh.value
+        #expect(model.chiefEnabled)
+        #expect(!model.chiefSwitchUnconfirmed)
+    }
+
+    @Test(arguments: [BoardError.questionAnswered, "The session is closed"])
+    func aQuestionRefusalSurvivesTheRow(_ message: String) async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let need = makeNeed(request: "req-1", options: [Question.Option(label: "Publish"), Question.Option(label: "Wait")])
+        var snapshot = Snapshot()
+        snapshot.needs = [need]
+        model.setSampleBoard(snapshot)
+        let send = Task { await model.submitAnswer(need, ["q1": .one("Wait")]) }
+        await waitUntil { await link.started == 1 }
+        if message != BoardError.questionAnswered { model.setSampleBoard(Snapshot()) }
+        await link.fail(1, BoardError(text: message, status: 400, outcome: .refused))
+        await send.value
+        #expect(model.answerNotice == message)
+        #expect(model.answerProblems.isEmpty)
     }
 
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
@@ -572,10 +652,14 @@ private final class FakeClock: @unchecked Sendable {
 private actor OvertakenLink: BoardLink {
     private(set) var started = 0
     private(set) var choices: [Bool] = []
+    private(set) var settingsRequests: [(method: String, body: Data)] = []
     private var replies: [Int: CheckedContinuation<Data, any Error>] = [:]
 
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
-        if path == "/v1/settings", let body { choices.append(try JSONDecoder().decode(BoardSettings.self, from: body).autoSummaries) }
+        if path == "/v1/settings", let body {
+            settingsRequests.append((method, body))
+            if let choice = try? JSONDecoder().decode([String: Bool].self, from: body)["autoSummaries"] { choices.append(choice) }
+        }
         started += 1
         let number = started
         return try await withCheckedThrowingContinuation { replies[number] = $0 }

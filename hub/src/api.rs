@@ -192,6 +192,7 @@ fn route(hub: &Arc<Hub>, method: &Method, path: &str, query: &str, body: Value) 
         (Method::Get, "/v1/devices") => data(Ok(devices())),
         (Method::Put, "/v1/library") => done(read::<Library>(body).and_then(|l| store::save("library.json", &l))),
         (Method::Put, "/v1/settings") => done(read::<Settings>(body).and_then(|s| hub.change_settings(s))),
+        (Method::Patch, "/v1/settings") => done(hub.patch_settings(body)),
         (Method::Post, "/v1/projects") => done(read::<NewProject>(body).and_then(|p| hub.new_project(p))),
         (Method::Post, _) => {
             let m: Message = match read(body) { Ok(m) => m, Err(e) => return Some(Err(e)) };
