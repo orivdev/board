@@ -12,6 +12,11 @@ private let log = Logger(subsystem: "dev.oriv.board", category: "connection")
 final class BoardModel {
     enum Phase { case unpaired, connecting, ready }
 
+    struct UnclearSend: Equatable, Sendable {
+        let request: String
+        let text: String
+    }
+
     struct PendingAnswer: Equatable, Sendable {
         let key: String
         let question: Question
@@ -34,6 +39,9 @@ final class BoardModel {
     private(set) var answerNotice: String?
     private(set) var answeredRequests: Set<String> = []
     private(set) var uncertainAnswers: Set<String> = []
+    /// Chat messages that may have arrived. The same words again to the same chat reuse the number,
+    /// so the Board passes them on once.
+    private(set) var unclearSends: [ChatTarget: UnclearSend] = [:]
     var chiefEnabled: Bool { board.chief?.on == true }
     var visibleNeeds: [Need] { board.needs.filter { !answeredRequests.contains(Self.answerKey($0)) } }
     var hasActiveAnswers: Bool { !pendingAnswers.isEmpty || !inflightSends.isEmpty }
@@ -271,6 +279,7 @@ final class BoardModel {
         answerNotice = nil
         answeredRequests.removeAll()
         uncertainAnswers.removeAll()
+        unclearSends.removeAll()
         startRelay()
         board = Snapshot()
         phase = .unpaired
@@ -608,6 +617,30 @@ final class BoardModel {
         }
     }
 
+    /// Sends a chat message. A send without a clear answer keeps its number for the same words in the same chat.
+    func sendChat(_ target: ChatTarget, _ text: String, agent: Agent? = nil, fresh: Bool = false) async throws {
+        let request = unclearSends[target].flatMap { $0.text == text ? $0.request : nil } ?? UUID().uuidString
+        do {
+            try await say(target, text, request: request, agent: agent, fresh: fresh)
+            if unclearSends[target]?.request == request { unclearSends[target] = nil }
+        } catch {
+            if Self.mayHaveArrived(error) { unclearSends[target] = UnclearSend(request: request, text: text) }
+            else if unclearSends[target]?.request == request { unclearSends[target] = nil }
+            throw error
+        }
+    }
+
+    /// The chat shows the message, so the same words again are a new message.
+    func settleUnclearSend(_ target: ChatTarget) { unclearSends[target] = nil }
+
+    /// Only a clear "no" from the Board, iCloud or the network means a message did not arrive.
+    nonisolated static func mayHaveArrived(_ error: any Error) -> Bool {
+        guard let error = error as? BoardError else { return !(error is CancellationError) }
+        return !error.refused && error.outcome != .refused
+    }
+
+    static let mayHaveArrivedText = "This may have arrived. Look at the chat before you send it again."
+
     enum Answer: Encodable {
         case one(String), many([String])
         func encode(to encoder: any Encoder) throws {
@@ -844,10 +877,18 @@ final class BoardModel {
     }
 
     /// Sends the task to the project's own chat, so no new thread is opened for it.
+    /// Pressing it again after an unclear send reuses the number, so the agent gets it once.
     func handOver(_ item: WorkItem, in project: Project) {
         Task {
-            let sent = await attempt { try await say(.board(project.id), "Please do this task now: \(item.title)", request: UUID().uuidString, agent: nil, fresh: false) }
-            if sent { change(project, "state", item, state: "doing") }
+            let connected = connection
+            do {
+                try await sendChat(.board(project.id), "Please do this task now: \(item.title)")
+                guard connected == connection else { return }
+                change(project, "state", item, state: "doing")
+            } catch {
+                guard connected == connection else { return }
+                notice = Self.mayHaveArrived(error) ? "This may have reached the project's chat. Look there before you hand it over again." : error.localizedDescription
+            }
         }
     }
 

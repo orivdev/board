@@ -577,6 +577,58 @@ import Testing
         #expect(model.answerProblems.isEmpty)
     }
 
+    @Test func handingOverATaskAgainAfterAnUnclearSendKeepsItsNumber() async throws {
+        let link = ChatFixtureLink(failures: [BoardError(text: "The Mac that passes messages on didn't answer in time.", status: BoardError.unclearStatus)])
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let project = try JSONDecoder().decode(Project.self, from: Data(#"{"id":"catalog","name":"Catalog","repo":"","places":[],"state":"idle","now":"","updatedAt":0,"sessions":[],"pulls":[],"summary":null,"design":null,"stack":[],"hasChat":true,"doing":"","tasks":[],"shipped":[],"spans":[]}"#.utf8))
+        let item = WorkItem(id: "w1", title: "Ship the winter page", note: "", state: "next", at: 0, you: false, mine: true)
+        model.handOver(item, in: project)
+        await waitUntil { await link.chats.count == 1 && model.notice != nil }
+        model.handOver(item, in: project)
+        await waitUntil { await link.chats.count == 2 }
+        let chats = await link.chats
+        #expect(chats[0].request == chats[1].request)
+        #expect(chats[0].text == chats[1].text)
+    }
+
+    @Test func sendingTheSameWordsAfterAnUnclearSendKeepsTheNumber() async throws {
+        let unclear = BoardError(text: "The Board isn't answering")
+        let link = ChatFixtureLink(failures: [unclear, unclear])
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "deploy it") }
+        #expect(model.unclearSends[.board("main")]?.text == "deploy it")
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "deploy it") }
+        try await model.sendChat(.board("main"), "deploy it")
+        // Another chat, or changed words, is a new message.
+        try await model.sendChat(.board("catalog"), "deploy it")
+        try await model.sendChat(.board("main"), "deploy it")
+        var chats = await link.chats
+        #expect(chats.count == 5)
+        #expect(Set(chats[0...2].map(\.request)).count == 1)
+        #expect(Set(chats.map(\.request)).count == 3)
+        #expect(model.unclearSends.isEmpty)
+
+        // A clear refusal releases the number; words put back and sent again are a new try.
+        await link.fail(next: [unclear, BoardError(text: "The message is empty", status: 400)])
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "ship") }
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "ship now") }
+        #expect(model.unclearSends[.board("main")]?.text == "ship")
+        try await model.sendChat(.board("main"), "ship")
+        // Once the chat shows it, the same words again are a new message.
+        model.settleUnclearSend(.board("main"))
+        try await model.sendChat(.board("main"), "ship")
+        chats = await link.chats
+        #expect(chats[5].request != chats[6].request)
+        #expect(chats[5].request == chats[7].request)
+        #expect(chats[8].request != chats[7].request)
+        #expect(!BoardModel.mayHaveArrived(BoardError(text: "You're offline", outcome: .refused)))
+        #expect(BoardModel.mayHaveArrived(BoardError(text: "Late", status: BoardError.unclearStatus)))
+    }
+
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
         Need(
             id: "need-catalog", kind: "question", title: "Publish winter page?", detail: "",
@@ -726,6 +778,28 @@ private actor AnswerFixtureLink: BoardLink {
             answers.append(Sent(request: req, answer: map.values.first ?? ""))
             return Data(#"{"ok":true}"#.utf8)
         }
+        return Data("{}".utf8)
+    }
+}
+
+
+private actor ChatFixtureLink: BoardLink {
+    struct Chat: Sendable { var request: String; var text: String }
+    private var failures: [any Error]
+    private(set) var chats: [Chat] = []
+
+    init(failures: [any Error] = []) { self.failures = failures }
+
+    func fail(next errors: [any Error]) { failures = errors }
+
+    func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if method == "POST", path == "/v1/chat" || path == "/v1/thread" {
+            let fields = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
+            chats.append(Chat(request: fields?["request"] as? String ?? "", text: fields?["text"] as? String ?? ""))
+            if !failures.isEmpty { throw failures.removeFirst() }
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        if path == "/v1/snapshot" { return Data(#"{"version":1,"at":1,"projects":[]}"#.utf8) }
         return Data("{}".utf8)
     }
 }

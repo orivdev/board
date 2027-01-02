@@ -14,7 +14,9 @@ struct ChatScreen: View {
     @State private var loaded = false
     @State private var problem: String?
     @State private var draft = ""
-    @State private var pending: (request: String, text: String, after: Int)?
+    @State private var pending: (text: String, after: Int)?
+    /// A send that may have arrived: the warning stays until the chat shows it or the next send.
+    @State private var unclear: (text: String, seen: Set<String>)?
     @State private var agent: Agent?
     @State private var fresh = false
     @FocusState private var writing: Bool
@@ -152,6 +154,7 @@ struct ChatScreen: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: OrivSpacing.xs) {
+            if unclear != nil { Text(BoardModel.mayHaveArrivedText).font(Look.secondary).foregroundStyle(Look.warn) }
             if let problem { Text(problem).font(Look.secondary).foregroundStyle(Look.bad) }
             if let agent, agent != Agent(instanceId: chat.agent, model: chat.model), !chat.messages.isEmpty {
                 Text("\(agentName(agent.instanceId)) answers from your next message on, in this same chat.").font(Look.secondary).foregroundStyle(Look.ink3)
@@ -186,19 +189,29 @@ struct ChatScreen: View {
     private func send() {
         guard canSend else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let request = UUID().uuidString
-        pending = (request, text, chat.messages.count)
-        draft = ""; problem = nil
+        pending = (text, chat.messages.count)
+        draft = ""; problem = nil; unclear = nil
         Task {
             do {
-                try await model.say(target, text, request: request, agent: agent, fresh: fresh)
+                // The same words after an unclear send keep their number, so the Board passes them on once.
+                try await model.sendChat(target, text, agent: agent, fresh: fresh)
                 agent = nil; fresh = false
                 await load()
-            } catch { problem = error.localizedDescription; draft = text; pending = nil }
+            } catch {
+                pending = nil
+                // Never over what was typed in the meantime.
+                if draft.isEmpty { draft = text }
+                if model.unclearSends[target]?.text == text { unclear = (text, Set(chat.messages.map(\.id))) } else { problem = error.localizedDescription }
+            }
         }
     }
 
     private func follow() async {
+        // Coming back to a chat whose last send may have arrived: say so again.
+        if let earlier = model.unclearSends[target] {
+            if unclear?.text != earlier.text { unclear = (earlier.text, []) }
+            if draft.isEmpty { draft = earlier.text }
+        } else { unclear = nil }
         while !Task.isCancelled {
             if !fresh, !loaded || BoardModel.someoneLooks { await load() }
             try? await Task.sleep(for: .seconds(chat.working || pending != nil ? 2 : 8))
@@ -208,7 +221,14 @@ struct ChatScreen: View {
     private func load() async {
         do {
             let new = try await model.chat(target)
-            if let sent = pending, new.messages.contains(where: { $0.mine && $0.text == sent.text && !chat.messages.map(\.id).contains($0.id) }) { pending = nil }
+            let known = Set(chat.messages.map(\.id))
+            if let sent = pending, new.messages.contains(where: { $0.mine && $0.text == sent.text && !known.contains($0.id) }) { pending = nil }
+            if let sent = unclear, new.messages.contains(where: { $0.mine && $0.text == sent.text && !sent.seen.contains($0.id) }) {
+                // It arrived: the words put back are no longer needed, and the same words again are a new message.
+                unclear = nil
+                model.settleUnclearSend(target)
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines) == sent.text { draft = "" }
+            }
             chat = new; loaded = true; problem = nil
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
