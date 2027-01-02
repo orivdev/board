@@ -16,10 +16,9 @@ mac_tests() {
         PRODUCT_BUNDLE_IDENTIFIER=dev.oriv.board.dev INFOPLIST_KEY_LSBackgroundOnly=YES test-without-building
 }
 
-mac_tests > "$out/mac.log" 2>&1 & mac=$!
-xcodebuild -scheme OrivBoardPhone -destination 'generic/platform=iOS Simulator' -derivedDataPath "$out/ios" ARCHS=arm64 build > "$out/ios.log" 2>&1 & ios=$!
+# One after the other, so a small Mac runs one build at a time.
 status=0
-wait $mac || status=1
-wait $ios || status=1
+mac_tests > "$out/mac.log" 2>&1 || status=1
+xcodebuild -scheme OrivBoardPhone -destination 'generic/platform=iOS Simulator' -derivedDataPath "$out/ios" ARCHS=arm64 build > "$out/ios.log" 2>&1 || status=1
 grep -hE "error:|warning:|✘|Test run" "$out/mac.log" "$out/ios.log" | grep -vE "Metadata extraction|\[Connection\]" | sort -u
 exit $status

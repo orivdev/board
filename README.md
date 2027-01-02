@@ -69,6 +69,6 @@ oriv-board pair                      # a one-time code for the first device
 
 ## Contribute
 
-`scripts/check.sh` builds both apps and runs the Mac tests in a background-only host. To draw sample pictures from that background-only build, run its executable with `ORIV_BOARD_PICTURES=chief`. The renderer uses the built-in sample Board and prints its temporary output folder. `cargo test` and `cargo clippy` in `hub` check the Board.
+`scripts/check.sh` builds both apps, one after the other, and runs the Mac tests in a background-only host. To draw sample pictures from that background-only build, run its executable with `ORIV_BOARD_PICTURES=chief`. The renderer uses the built-in sample Board and prints its temporary output folder. `cargo test` and `cargo clippy` in `hub` check the Board.
 
 Free and open source under the [MIT license](LICENSE).
