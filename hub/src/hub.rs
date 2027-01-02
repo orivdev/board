@@ -33,7 +33,8 @@ pub struct Hub {
     saved: Mutex<Saved>,
     /// When the Board last tried to summarise a project on its own.
     tried: Mutex<BTreeMap<String, u64>>,
-    /// Held while a chat starts, so two quick messages never open two threads.
+    /// Held while a message is passed on, so two quick messages never open two threads
+    /// and a repeated message number waits for the first.
     starting: Mutex<()>,
     answering: Mutex<()>,
     /// When an app last asked for something.
@@ -87,7 +88,7 @@ struct Saved {
     /// How much the summaries used today.
     used: Used,
     summary_costs: BTreeMap<String, f64>,
-    /// Requests already carried out, so a repeated one is not done twice.
+    /// Requests already carried out, so a repeated one is not done twice. Kept for 30 days.
     requests: BTreeMap<String, u64>,
 }
 
@@ -677,7 +678,22 @@ impl Hub {
     }
 
     pub fn send(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), String> {
-        self.send_exact(at, message.trim(), request, true).map_err(Into::into)
+        let _one_at_a_time = self.starting.lock().unwrap();
+        self.once(request, || self.send_exact(at, message.trim(), request, true).map_err(Into::into))
+    }
+
+    /// An app sends a message again with the same number when it didn't hear back. A number that was
+    /// carried out is remembered for 30 days, also across a restart, and answers as it did the first time.
+    /// Hold `starting` while calling this.
+    fn once(&self, request: &str, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if request.is_empty() { return work(); }
+        if self.saved.lock().unwrap().requests.contains_key(request) { return Ok(()); }
+        work()?;
+        self.keep(|saved| {
+            saved.requests.retain(|_, at| *at + 30 * DAY > now_ms());
+            saved.requests.insert(request.into(), now_ms());
+        });
+        Ok(())
     }
 
     pub fn send_chief(&self, at: &ThreadRef, message: &str, request: &str) -> Result<(), chief::Delivery> {
@@ -706,13 +722,17 @@ impl Hub {
     pub fn say(&self, with: &str, message: &str, request: &str, agent: Option<Agent>, fresh: bool) -> Result<(), String> {
         let _one_at_a_time = self.starting.lock().unwrap();
         if message.trim().is_empty() { return Err("The message is empty".into()); }
+        self.once(request, || self.say_now(with, message, request, agent, fresh))
+    }
+
+    fn say_now(&self, with: &str, message: &str, request: &str, agent: Option<Agent>, fresh: bool) -> Result<(), String> {
         let known = self.open_chat(with);
         if let Some((key, mut chat)) = known.clone() && !fresh {
             if let Some(agent) = agent && agent != chat.agent {
                 self.call(&chat.at.environment, "t3_thread_configure", json!({ "threadId": chat.at.thread, "modelSelection": agent }))?;
                 chat.agent = agent;
             }
-            self.send(&chat.at, message, request)?;
+            self.send_exact(&chat.at, message.trim(), request, true)?;
             self.keep(|saved| { saved.chats.insert(key, chat); });
             return Ok(());
         }
@@ -1288,6 +1308,42 @@ mod tests {
         peer.join().unwrap();
         assert!(matches!(answer_result(Err(t3::Error::Refused("Request r is no longer pending".into()))),
             Err(chief::Delivery::NotSent(reason)) if reason == ANSWERED));
+    }
+
+    /// A fake T3 Code that answers every call and counts the messages it was asked to send.
+    fn counting_t3() -> (T3Access, Arc<AtomicU64>, std::thread::JoinHandle<()>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let access = T3Access { url: format!("http://{}", server.server_addr()), token: "fixture".into(), ..Default::default() };
+        let sent = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&sent);
+        let peer = std::thread::spawn(move || {
+            while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_secs(2)) {
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap_or_default();
+                if body["params"]["name"] == "t3_thread_send" { counter.fetch_add(1, Ordering::SeqCst); }
+                let reply = json!({ "result": { "structuredContent": { "ok": true } } });
+                let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+            }
+        });
+        (access, sent, peer)
+    }
+
+    #[test]
+    fn a_repeated_message_number_is_sent_once_also_after_a_restart() {
+        let (access, sent, peer) = counting_t3();
+        let hub = fixture_hub(access.clone());
+        let at = ThreadRef { environment: "e".into(), thread: "t".into() };
+        assert_eq!(hub.send(&at, "deploy it", "n1"), Ok(()));
+        assert_eq!(hub.send(&at, "deploy it", "n1"), Ok(()));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        // board.json keeps the numbers, so a restarted Board still knows them.
+        let kept = serde_json::to_vec(&*hub.saved.lock().unwrap()).unwrap();
+        let restarted = fixture_hub(access);
+        *restarted.saved.lock().unwrap() = serde_json::from_slice(&kept).unwrap();
+        assert_eq!(restarted.send(&at, "deploy it", "n1"), Ok(()));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert_eq!(restarted.send(&at, "deploy it", "n2"), Ok(()));
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+        peer.join().unwrap();
     }
 
     #[test]
