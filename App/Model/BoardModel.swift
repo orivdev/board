@@ -12,6 +12,11 @@ private let log = Logger(subsystem: "dev.oriv.board", category: "connection")
 final class BoardModel {
     enum Phase { case unpaired, connecting, ready }
 
+    struct UnclearSend: Equatable, Sendable {
+        let request: String
+        let text: String
+    }
+
     struct PendingAnswer: Equatable, Sendable {
         let key: String
         let question: Question
@@ -34,6 +39,12 @@ final class BoardModel {
     private(set) var answerNotice: String?
     private(set) var answeredRequests: Set<String> = []
     private(set) var uncertainAnswers: Set<String> = []
+    /// Chat messages that may have arrived. The same words again to the same chat reuse the number,
+    /// so the Board passes them on once.
+    private(set) var unclearSends: [ChatTarget: UnclearSend] = [:]
+    /// False until the first refresh succeeds, while refreshes fail, and while the Board can't read a machine:
+    /// the picture may be old.
+    private(set) var upToDate = false
     var chiefEnabled: Bool { board.chief?.on == true }
     var visibleNeeds: [Need] { board.needs.filter { !answeredRequests.contains(Self.answerKey($0)) } }
     var hasActiveAnswers: Bool { !pendingAnswers.isEmpty || !inflightSends.isEmpty }
@@ -44,6 +55,8 @@ final class BoardModel {
     @ObservationIgnored var now: () -> Date = { .now }
     @ObservationIgnored private var connection = 0
     @ObservationIgnored private var refreshNumber = 0
+    /// Seconds iCloud last asked this device to wait.
+    @ObservationIgnored private var slowDown: Double = 0
     @ObservationIgnored private var settingsTask: Task<Void, Never>?
     private var nextSettings: [BoardSettings.Change] = []
     private var settingsInFlight: BoardSettings.Change?
@@ -93,6 +106,7 @@ final class BoardModel {
             if state == .answers, let pending = SampleBoard.pendingAnswer(for: sample) {
                 pendingAnswers[pending.key] = pending
             }
+            upToDate = true
             phase = .ready
             Look.share(board.projects.map(\.name))
             return
@@ -103,9 +117,10 @@ final class BoardModel {
     }
 
     #if DEBUG && os(macOS)
-    init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil, sampleAddress: String? = nil) {
+    init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil, sampleAddress: String? = nil, upToDate: Bool = true) {
         board = picture
         self.problem = problem
+        self.upToDate = upToDate
         self.fixtureAddress = sampleAddress ?? ""
         storageDirectory = .temporaryDirectory.appending(path: UUID().uuidString)
         self.sampleMode = sampleAddress != nil
@@ -113,6 +128,8 @@ final class BoardModel {
         phase = .ready
         Look.share(board.projects.map(\.name))
     }
+
+    var storageForTests: URL { storageDirectory }
 
     init(testLink: any BoardLink, address: String, storage: URL) {
         phase = .ready
@@ -126,6 +143,7 @@ final class BoardModel {
     #if DEBUG
     func setSampleBoard(_ snapshot: Snapshot) {
         board = snapshot
+        upToDate = true
         reconcilePendingAnswers()
     }
 
@@ -271,6 +289,8 @@ final class BoardModel {
         answerNotice = nil
         answeredRequests.removeAll()
         uncertainAnswers.removeAll()
+        unclearSends.removeAll()
+        upToDate = false
         startRelay()
         board = Snapshot()
         phase = .unpaired
@@ -283,7 +303,9 @@ final class BoardModel {
         #endif
         while !Task.isCancelled {
             if link != nil, board.at == 0 || Self.someoneLooks { await refresh() }
-            try? await Task.sleep(for: .seconds(throughCloud ? 12 : board.busy.isEmpty ? 6 : 2))
+            // When iCloud asks for a pause, it gets one.
+            try? await Task.sleep(for: .seconds(max(slowDown, throughCloud ? 12 : board.busy.isEmpty ? 6 : 2)))
+            slowDown = 0
         }
     }
 
@@ -311,6 +333,7 @@ final class BoardModel {
             var latest = try JSONDecoder().decode(Snapshot.self, from: data)
             guard latest.at > 0 else {
                 problem = latest.problem.isEmpty ? nil : latest.problem
+                upToDate = false
                 return
             }
             let reported = Set(latest.needs.map(Self.answerKey))
@@ -325,16 +348,21 @@ final class BoardModel {
             reconcilePendingAnswers()
             if !chiefEnabled || board.chief?.omittedCount == 0 { chiefPending = nil }
             problem = board.problem.isEmpty ? nil : board.problem
+            // The Board answered, but it couldn't read T3 Code or one of the machines: a question may be missing.
+            upToDate = board.problem.isEmpty
             phase = .ready
         } catch is CancellationError {
         } catch let error as BoardError {
             guard connected == connection, number == refreshNumber else { return }
             if error.unpaired { disconnect() }
             problem = error.unpaired ? "This device was removed from the Board. Connect it again with a new code." : error.text
+            upToDate = false
+            slowDown = error.retryAfter ?? 0
         } catch let error as URLError where error.code == .cancelled {
         } catch {
             guard connected == connection, number == refreshNumber else { return }
             problem = "The Board's answer could not be read. The app or the Board may need an update."
+            upToDate = false
         }
     }
 
@@ -608,6 +636,30 @@ final class BoardModel {
         }
     }
 
+    /// Sends a chat message. A send without a clear answer keeps its number for the same words in the same chat.
+    func sendChat(_ target: ChatTarget, _ text: String, agent: Agent? = nil, fresh: Bool = false) async throws {
+        let request = unclearSends[target].flatMap { $0.text == text ? $0.request : nil } ?? UUID().uuidString
+        do {
+            try await say(target, text, request: request, agent: agent, fresh: fresh)
+            if unclearSends[target]?.request == request { unclearSends[target] = nil }
+        } catch {
+            if Self.mayHaveArrived(error) { unclearSends[target] = UnclearSend(request: request, text: text) }
+            else if unclearSends[target]?.request == request { unclearSends[target] = nil }
+            throw error
+        }
+    }
+
+    /// The chat shows the message, so the same words again are a new message.
+    func settleUnclearSend(_ target: ChatTarget) { unclearSends[target] = nil }
+
+    /// Only a clear "no" from the Board, iCloud or the network means a message did not arrive.
+    nonisolated static func mayHaveArrived(_ error: any Error) -> Bool {
+        guard let error = error as? BoardError else { return !(error is CancellationError) }
+        return !error.refused && error.outcome != .refused
+    }
+
+    static let mayHaveArrivedText = "This may have arrived. Look at the chat before you send it again."
+
     enum Answer: Encodable {
         case one(String), many([String])
         func encode(to encoder: any Encoder) throws {
@@ -731,12 +783,31 @@ final class BoardModel {
         pendingAnswers.removeValue(forKey: key)
     }
 
-    func flushPendingAnswersForBackground() async {
+    /// Leaving the app: each quick answer keeps the rest of its 5 seconds, so Undo still works, then goes.
+    func finishPendingAnswers() async {
+        while let (key, task) = answerTasks.first {
+            await task.value
+            if answerTasks[key] == task { answerTasks.removeValue(forKey: key) }
+        }
+        while let task = inflightSends.values.first { await task.value }
+    }
+
+    /// At most `limit`. An answer still on its way then keeps its saved "may have been sent" mark.
+    func finishPendingAnswers(within limit: Duration) async {
+        let wait = self.wait
+        await withCheckedContinuation { (finished: CheckedContinuation<Void, Never>) in
+            let first = FirstOf(finished)
+            Task { @MainActor in await self.finishPendingAnswers(); first.end() }
+            Task { try? await wait(limit); first.end() }
+        }
+    }
+
+    /// When there's no time left: sends every queued quick answer now.
+    func sendPendingAnswersNow() {
         for item in Array(pendingAnswers.values) where !item.sending {
             answerTasks.removeValue(forKey: item.key)?.cancel()
             if let need = board.needs.first(where: { Self.answerKey($0) == item.key }) { startQuickSend(need) }
         }
-        for task in Array(inflightSends.values) { await task.value }
     }
 
     private func startQuickSend(_ shown: Need) {
@@ -844,10 +915,18 @@ final class BoardModel {
     }
 
     /// Sends the task to the project's own chat, so no new thread is opened for it.
+    /// Pressing it again after an unclear send reuses the number, so the agent gets it once.
     func handOver(_ item: WorkItem, in project: Project) {
         Task {
-            let sent = await attempt { try await say(.board(project.id), "Please do this task now: \(item.title)", request: UUID().uuidString, agent: nil, fresh: false) }
-            if sent { change(project, "state", item, state: "doing") }
+            let connected = connection
+            do {
+                try await sendChat(.board(project.id), "Please do this task now: \(item.title)")
+                guard connected == connection else { return }
+                change(project, "state", item, state: "doing")
+            } catch {
+                guard connected == connection else { return }
+                notice = Self.mayHaveArrived(error) ? "This may have reached the project's chat. Look there before you hand it over again." : error.localizedDescription
+            }
         }
     }
 
@@ -912,6 +991,14 @@ final class BoardModel {
         try await send("PUT", "/v1/library", library)
         board.library = library
     }
+}
+
+/// Resumes once, for whichever finishes first.
+private final class FirstOf: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Void, Never>?
+    init(_ waiting: CheckedContinuation<Void, Never>) { self.waiting = waiting }
+    func end() { lock.withLock { let next = waiting; waiting = nil; return next }?.resume() }
 }
 
 enum ChatTarget: Hashable {

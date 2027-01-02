@@ -9,11 +9,26 @@ struct TodayView: View {
 
     init(allNeeds: Bool = false) { _allNeeds = State(initialValue: allNeeds) }
 
-    private var heading: String {
-        let asks = model.visibleNeeds.count
-        if asks == 0, let chief = model.board.chief, chief.on, chief.waiting > 0 { return "Nothing urgent" }
+    /// The all-clear is only said for a picture that is current. An older one says from when it is.
+    static func heading(asks: Int, chiefWaiting: Bool, upToDate: Bool, failing: Bool) -> String {
+        if asks == 0, !upToDate { return failing ? "Can't check right now" : "Checking…" }
+        if asks == 0, chiefWaiting { return "Nothing urgent" }
         let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
         return asks == 0 ? "Nothing needs you" : "\(asks < words.count ? words[asks] : "\(asks)") \(asks == 1 ? "thing needs" : "things need") you"
+    }
+
+    static func lede(asks: Int, upToDate: Bool, at: Double, now: Date = .now) -> String? {
+        guard upToDate else {
+            guard at > 0 else { return nil }
+            return Look.asOf(at.date, now: now) + (asks == 0 ? ", nothing needed you." : ".")
+        }
+        return asks == 0 ? "Your agents are working quietly." : nil
+    }
+
+    private var heading: String {
+        let chief = model.board.chief
+        return Self.heading(asks: model.visibleNeeds.count, chiefWaiting: chief?.on == true && (chief?.waiting ?? 0) > 0,
+                            upToDate: model.upToDate, failing: model.problem != nil)
     }
 
     private var cap: Int {
@@ -39,7 +54,7 @@ struct TodayView: View {
 
         Screen(
             title: heading,
-            lede: needs.isEmpty ? "Your agents are working quietly." : nil,
+            lede: Self.lede(asks: needs.count, upToDate: model.upToDate, at: board.at),
             barTitle: Date.now.formatted(.dateTime.weekday(.wide).day().month(.wide)),
             topNote: Date.now.formatted(.dateTime.weekday(.wide).day().month(.wide))
         ) {
@@ -126,7 +141,7 @@ struct TodayView: View {
             #if os(macOS)
             HStack(spacing: 12) {
                 Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
-                if board.at > 0 { Text(Look.clock(board.at.date)).monospacedDigit() }
+                if board.at > 0 { Text(Look.when(board.at.date)).monospacedDigit() }
             }
             .font(Look.secondary.weight(.medium)).foregroundStyle(Look.ink3).padding(.top, 6)
             #endif
@@ -193,7 +208,7 @@ private struct WorkingList: View {
 struct Freshness: View {
     @Environment(BoardModel.self) private var model
     var body: some View {
-        if model.board.at > 0 { Text(Look.clock(model.board.at.date)).font(Look.small).foregroundStyle(Look.ink3).monospacedDigit() }
+        if model.board.at > 0 { Text(Look.when(model.board.at.date)).font(Look.small).foregroundStyle(Look.ink3).monospacedDigit() }
     }
 }
 

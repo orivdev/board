@@ -21,6 +21,22 @@ import SwiftUI
         return BoardModel(picture: board, pendingAnswer: pending, sampleAddress: SampleBoard.address)
     }
 
+    /// A saved picture that isn't current: still checking, or from yesterday while the Board can't be reached.
+    private static func olderModel(offline: Bool) -> BoardModel {
+        var board = SampleBoard.snapshot(.clear)
+        if offline { board.at -= 86_400_000 }
+        return BoardModel(picture: board, problem: offline ? "You're offline" : nil, sampleAddress: SampleBoard.address, upToDate: false)
+    }
+
+    /// One question in the list could not be read.
+    private static func unreadableModel() -> BoardModel {
+        var board = SampleBoard.snapshot(.normal)
+        let session = board.projects.first { !$0.sessions.isEmpty }?.sessions.first
+        board.needs.insert(Need(id: "unreadable:sample", kind: "question", title: session?.title ?? "A question", detail: Need.unreadable,
+                                project: board.projects.first?.id ?? "", thread: session?.at, questions: [], request: ""), at: 1)
+        return BoardModel(picture: board, sampleAddress: SampleBoard.address)
+    }
+
     private static func macFrame<Content: View>(model: BoardModel, spot: Spot, @ViewBuilder content: () -> Content) -> AnyView {
         AnyView(
             HStack(alignment: .top, spacing: 0) {
@@ -43,6 +59,7 @@ import SwiftUI
         let mac = NSSize(width: 1280, height: 860)
         let connectView = AnyView(ConnectView(address: SampleBoard.address, code: "K7PM-4WQX").environment(normal))
         let chatView = ChatScreen(target: .board("main"), title: "All projects", sample: SampleBoard.chat)
+        let typedChat = ChatScreen(target: .board("main"), title: "All projects", sample: SampleBoard.chat, draft: "Publish the winter page now")
         let settingsView = SettingsView(isSheet: false, sampleDevices: SampleBoard.devices)
         let chiefSettings = ChiefSettingsView(sample: SampleBoard.chiefSettings)
         let chiefBrain = ChiefBrainView(sample: SampleBoard.chiefBrain)
@@ -54,6 +71,11 @@ import SwiftUI
             ("today-mac-dark", { macFrame(model: normal, spot: .today) { TodayView() } }, .dark),
             ("today-busy-mac-light", { macFrame(model: busy, spot: .today) { TodayView() } }, .light),
             ("today-clear-mac-light", { macFrame(model: clear, spot: .today) { TodayView() } }, .light),
+            ("today-checking-mac-light", { macFrame(model: olderModel(offline: false), spot: .today) { TodayView() } }, .light),
+            ("today-older-mac-light", { macFrame(model: olderModel(offline: true), spot: .today) { TodayView() } }, .light),
+            ("today-older-mac-dark", { macFrame(model: olderModel(offline: true), spot: .today) { TodayView() } }, .dark),
+            ("today-unreadable-mac-light", { macFrame(model: unreadableModel(), spot: .today) { TodayView(allNeeds: true) } }, .light),
+            ("today-unreadable-mac-dark", { macFrame(model: unreadableModel(), spot: .today) { TodayView(allNeeds: true) } }, .dark),
             ("today-answers-mac-light", { macFrame(model: sampleModel(.answers), spot: .today) { TodayView(allNeeds: true) } }, .light),
             ("chief-mac-light", { macFrame(model: normal, spot: .chief) { ChiefView() } }, .light),
             ("chief-mac-dark", { macFrame(model: normal, spot: .chief) { ChiefView() } }, .dark),
@@ -66,6 +88,8 @@ import SwiftUI
             ("tasks-mac-dark", { macFrame(model: normal, spot: .tasks) { TasksView() } }, .dark),
             ("chat-mac-light", { macFrame(model: normal, spot: .chat) { chatView } }, .light),
             ("chat-mac-dark", { macFrame(model: normal, spot: .chat) { chatView } }, .dark),
+            ("chat-typed-mac-light", { macFrame(model: normal, spot: .chat) { typedChat } }, .light),
+            ("chat-typed-mac-dark", { macFrame(model: normal, spot: .chat) { typedChat } }, .dark),
             ("projects-mac-light", { macFrame(model: normal, spot: .projects) { ProjectsView() } }, .light),
             ("project-mac-light", { macFrame(model: normal, spot: .projects) { ProjectView(id: "catalog") } }, .light),
             ("project-mac-dark", { macFrame(model: normal, spot: .projects) { ProjectView(id: "catalog") } }, .dark),

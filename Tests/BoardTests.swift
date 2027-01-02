@@ -1,6 +1,9 @@
 import Foundation
 @testable import OrivBoard
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 import Testing
 
 @MainActor struct BoardTests {
@@ -263,7 +266,7 @@ import Testing
 
         var flushFinished = false
         let flushTask = Task { @MainActor in
-            await model.flushPendingAnswersForBackground()
+            await model.finishPendingAnswers()
             flushFinished = true
         }
         await Task.yield()
@@ -305,14 +308,16 @@ import Testing
         await Task.yield()
     }
 
-    @Test func quickAnswerBackgroundFlushSendsQueuedImmediatelyOnce() async throws {
+    // When iOS ends the background time early, queued answers go at once, once.
+    @Test func quickAnswerBackgroundTimeRunningOutSendsQueuedImmediatelyOnce() async throws {
         let clock = FakeClock()
         let link = AnswerFixtureLink()
         let (model, need) = makeModel(link: link, clock: clock)
 
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
-        await model.flushPendingAnswersForBackground()
+        model.sendPendingAnswersNow()
+        await model.finishPendingAnswers()
 
         let sent = await link.answers
         #expect(sent.count == 1)
@@ -577,6 +582,241 @@ import Testing
         #expect(model.answerProblems.isEmpty)
     }
 
+    @Test func handingOverATaskAgainAfterAnUnclearSendKeepsItsNumber() async throws {
+        let link = ChatFixtureLink(failures: [BoardError(text: "The Mac that passes messages on didn't answer in time.", status: BoardError.unclearStatus)])
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        let project = try JSONDecoder().decode(Project.self, from: Data(#"{"id":"catalog","name":"Catalog","repo":"","places":[],"state":"idle","now":"","updatedAt":0,"sessions":[],"pulls":[],"summary":null,"design":null,"stack":[],"hasChat":true,"doing":"","tasks":[],"shipped":[],"spans":[]}"#.utf8))
+        let item = WorkItem(id: "w1", title: "Ship the winter page", note: "", state: "next", at: 0, you: false, mine: true)
+        model.handOver(item, in: project)
+        await waitUntil { await link.chats.count == 1 && model.notice != nil }
+        model.handOver(item, in: project)
+        await waitUntil { await link.chats.count == 2 }
+        let chats = await link.chats
+        #expect(chats[0].request == chats[1].request)
+        #expect(chats[0].text == chats[1].text)
+    }
+
+    @Test func oneQuestionInAnUnexpectedFormLeavesTheOthers() async throws {
+        let good = #"{"id":"need-catalog","kind":"question","title":"Publish?","detail":"","project":"catalog","thread":{"environment":"studio","thread":"t1"},"request":"req-1","questions":[{"id":"q1","question":"Publish the winter page now, or wait for the photos?","options":[{"label":"Publish"},{"label":"Wait"}],"allowCustomAnswer":true}]}"#
+        let odd = #"{"id":"need-shop","kind":"question","title":"Which size?","detail":"","project":"shop","thread":{"environment":"studio","thread":"t2"},"request":"req-2","questions":[{"id":"q1","question":7}]}"#
+        let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(#"{"version":1,"at":1,"projects":[],"needs":[\#(good),\#(odd)]}"#.utf8))
+        #expect(snapshot.needs.count == 2)
+        #expect(snapshot.needs.first?.quickQuestion != nil)
+        let skipped = try #require(snapshot.needs.last)
+        #expect(skipped.questions.isEmpty)
+        #expect(skipped.project == "shop")
+        #expect(skipped.thread == ThreadRef(environment: "studio", thread: "t2"))
+        #expect(!skipped.detail.isEmpty)
+
+        let clock = FakeClock()
+        let link = AnswerFixtureLink(snapshot: #"{"version":1,"at":1,"projects":[],"needs":[\#(good),\#(odd)]}"#)
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        await model.refresh()
+        #expect(model.pendingAnswers[need.identity] != nil)
+        #expect(model.answerNotice == nil)
+        clock.fireAll()
+        await waitUntil { await link.answers.count == 1 && !model.hasActiveAnswers }
+        #expect(await link.answers.first?.answer == "Publish")
+    }
+
+    @Test func leavingTheAppKeepsTheRestOfTheUndoTime() async throws {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink()
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let leaving = Task { await model.finishPendingAnswers() }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await link.answers.isEmpty)
+        #expect(model.pendingAnswers[need.identity]?.sending == false)
+        clock.fireAll()
+        await leaving.value
+        #expect(await link.answers.count == 1)
+    }
+
+    @Test func undoStillWorksAfterLeavingTheApp() async throws {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink()
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let leaving = Task { await model.finishPendingAnswers() }
+        for _ in 0..<20 { await Task.yield() }
+        model.undoQuickAnswer(need.identity)
+        await leaving.value
+        clock.fireAll()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await link.answers.isEmpty)
+    }
+
+    #if os(macOS)
+    @Test func quittingTheMacSendsAQueuedAnswerFirst() async throws {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink()
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let delegate = AppDelegate()
+        delegate.model = model
+        let quit = Replies()
+        delegate.replyToQuit = { quit.values.append($0) }
+        let reply = (delegate as NSApplicationDelegate).applicationShouldTerminate?(NSApplication.shared)
+        #expect(reply == .terminateLater)
+        await waitUntil { quit.values == [true] }
+        #expect(await link.answers.map(\.answer) == ["Publish"])
+        #expect(!model.hasActiveAnswers)
+        #expect((delegate as NSApplicationDelegate).applicationShouldTerminate?(NSApplication.shared) == .terminateNow)
+    }
+
+    @Test func quittingWaitsOnlyALittleForASlowAnswer() async throws {
+        let clock = FakeClock()
+        let sendGate = FakeClock()
+        let link = AnswerFixtureLink(sendGate: sendGate)
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let delegate = AppDelegate()
+        delegate.model = model
+        let quit = Replies()
+        delegate.replyToQuit = { quit.values.append($0) }
+        #expect((delegate as NSApplicationDelegate).applicationShouldTerminate?(NSApplication.shared) == .terminateLater)
+        await sendGate.waitUntilSleeping()
+        await clock.waitUntilSleeping()
+        #expect(clock.durations.last == .seconds(10))
+        #expect(quit.values.isEmpty)
+        clock.fireAll()
+        await waitUntil { quit.values == [true] }
+        // It may be on its way: the mark that says so is already saved.
+        #expect(BoardModel(testLink: link, address: "fixture", storage: model.storageForTests).isUncertainAnswer(need))
+        sendGate.fireAll()
+    }
+    #endif
+
+    @Test func sendingTheSameWordsAfterAnUnclearSendKeepsTheNumber() async throws {
+        let unclear = BoardError(text: "The Board isn't answering")
+        let link = ChatFixtureLink(failures: [unclear, unclear])
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "deploy it") }
+        #expect(model.unclearSends[.board("main")]?.text == "deploy it")
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "deploy it") }
+        try await model.sendChat(.board("main"), "deploy it")
+        // Another chat, or changed words, is a new message.
+        try await model.sendChat(.board("catalog"), "deploy it")
+        try await model.sendChat(.board("main"), "deploy it")
+        var chats = await link.chats
+        #expect(chats.count == 5)
+        #expect(Set(chats[0...2].map(\.request)).count == 1)
+        #expect(Set(chats.map(\.request)).count == 3)
+        #expect(model.unclearSends.isEmpty)
+
+        // A clear refusal releases the number; words put back and sent again are a new try.
+        await link.fail(next: [unclear, BoardError(text: "The message is empty", status: 400)])
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "ship") }
+        await #expect(throws: BoardError.self) { try await model.sendChat(.board("main"), "ship now") }
+        #expect(model.unclearSends[.board("main")]?.text == "ship")
+        try await model.sendChat(.board("main"), "ship")
+        // Once the chat shows it, the same words again are a new message.
+        model.settleUnclearSend(.board("main"))
+        try await model.sendChat(.board("main"), "ship")
+        chats = await link.chats
+        #expect(chats[5].request != chats[6].request)
+        #expect(chats[5].request == chats[7].request)
+        #expect(chats[8].request != chats[7].request)
+        #expect(!BoardModel.mayHaveArrived(BoardError(text: "You're offline", outcome: .refused)))
+        #expect(BoardModel.mayHaveArrived(BoardError(text: "Late", status: BoardError.unclearStatus)))
+    }
+
+    @Test func anOlderPictureNeverSaysNothingNeedsYou() {
+        #expect(TodayView.heading(asks: 0, chiefWaiting: false, upToDate: true, failing: false) == "Nothing needs you")
+        #expect(TodayView.heading(asks: 0, chiefWaiting: false, upToDate: false, failing: false) == "Checking…")
+        #expect(TodayView.heading(asks: 0, chiefWaiting: true, upToDate: false, failing: true) == "Can't check right now")
+        #expect(TodayView.heading(asks: 2, chiefWaiting: false, upToDate: false, failing: true) == "Two things need you")
+        let now = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: .now)!
+        let earlier = now.addingTimeInterval(-3600)
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
+        let time = Look.clock(earlier)
+        #expect(TodayView.lede(asks: 0, upToDate: true, at: earlier.timeIntervalSince1970 * 1000, now: now) == "Your agents are working quietly.")
+        #expect(TodayView.lede(asks: 0, upToDate: false, at: earlier.timeIntervalSince1970 * 1000, now: now) == "As of \(time), nothing needed you.")
+        #expect(TodayView.lede(asks: 1, upToDate: false, at: earlier.timeIntervalSince1970 * 1000, now: now) == "As of \(time).")
+        #expect(Look.when(yesterday, now: now) == "\(Look.clock(yesterday)) yesterday")
+        let older = Calendar.current.date(byAdding: .day, value: -5, to: now)!
+        #expect(Look.when(older, now: now).hasPrefix("\(Look.clock(older)), "))
+    }
+
+    @Test func thePictureIsCurrentOnlyAfterARefreshThatWorked() async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        #expect(!model.upToDate)
+        let first = Task { await model.refresh() }
+        await waitUntil { await link.started == 1 }
+        await link.reply(1, hub: "Fixture")
+        await first.value
+        #expect(model.upToDate)
+        let second = Task { await model.refresh() }
+        await waitUntil { await link.started == 2 }
+        await link.fail(2, BoardError(text: "You're offline", outcome: .refused))
+        await second.value
+        #expect(!model.upToDate)
+        #expect(model.problem == "You're offline")
+        // The Board answers, but it can't read one of the machines: a question may be missing.
+        let third = Task { await model.refresh() }
+        await waitUntil { await link.started == 3 }
+        await link.reply(3, data: Data(#"{"version":1,"at":1,"problem":"Studio is not answering. Showing what it last said.","projects":[]}"#.utf8))
+        await third.value
+        #expect(!model.upToDate)
+        #expect(model.problem?.hasPrefix("Studio") == true)
+    }
+
+    @Test func iCloudRepliesAreLookedForLessOftenButQuicklyAtFirst() {
+        #expect(Cloud.replyPause(after: 0) <= .milliseconds(500))
+        #expect(Cloud.replyPause(after: 1) > Cloud.replyPause(after: 0))
+        #expect(Cloud.replyPause(after: 40) == .seconds(4))
+        #expect(Cloud.replyPause(after: 0, retryAfter: 12) == .seconds(12))
+        var waited = Duration.zero, lookups = 0
+        while waited < .seconds(Cloud.patience) { waited += Cloud.replyPause(after: lookups); lookups += 1 }
+        // A fixed 0.9 s beat made 50 lookups in the same time.
+        #expect(lookups <= 16)
+        #expect(Cloud.replyPause(after: 0) + Cloud.replyPause(after: 1) + Cloud.replyPause(after: 2) < .seconds(3))
+        #expect(ChatScreen.pause(busy: true, cloud: true) > ChatScreen.pause(busy: true, cloud: false))
+        #expect(ChatScreen.pause(busy: false, cloud: true) > ChatScreen.pause(busy: false, cloud: false))
+    }
+
+    #if os(macOS)
+    @Test func theSendArrowStandsOutInLightAndDark() {
+        for dark in [false, true] {
+            for surface in [Look.surface, Look.canvas, Look.inset] {
+                #expect(contrast(ChatScreen.sendColor, surface, dark: dark) >= 4.5)
+            }
+        }
+    }
+
+    private func contrast(_ a: Color, _ b: Color, dark: Bool) -> Double {
+        var ratio = 0.0
+        NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
+            func linear(_ part: CGFloat) -> Double {
+                let value = Double(part)
+                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            func light(_ color: Color) -> Double {
+                let c = NSColor(color).usingColorSpace(.sRGB)!
+                let red = 0.2126 * linear(c.redComponent), green = 0.7152 * linear(c.greenComponent)
+                return red + green + 0.0722 * linear(c.blueComponent)
+            }
+            let (x, y) = (light(a), light(b))
+            ratio = (max(x, y) + 0.05) / (min(x, y) + 0.05)
+        }
+        return ratio
+    }
+    #endif
+
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
         Need(
             id: "need-catalog", kind: "question", title: "Publish winter page?", detail: "",
@@ -690,13 +930,15 @@ private actor AnswerFixtureLink: BoardLink {
     var keepNeedInSnapshot: Bool
     var keptRequest: String = "req-1"
     var sendGate: FakeClock?
+    var snapshot: String?
     private(set) var answers: [Sent] = []
     private(set) var calls = 0
 
-    init(failError: (any Error)? = nil, keepNeedInSnapshot: Bool = false, sendGate: FakeClock? = nil) {
+    init(failError: (any Error)? = nil, keepNeedInSnapshot: Bool = false, sendGate: FakeClock? = nil, snapshot: String? = nil) {
         self.failError = failError
         self.keepNeedInSnapshot = keepNeedInSnapshot
         self.sendGate = sendGate
+        self.snapshot = snapshot
     }
 
     func setKeepNeed(_ keep: Bool, request: String = "req-1") {
@@ -708,6 +950,7 @@ private actor AnswerFixtureLink: BoardLink {
 
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if path == "/v1/snapshot" {
+            if let snapshot { return Data(snapshot.utf8) }
             if keepNeedInSnapshot {
                 let json = """
                 {"version":1,"at":1,"projects":[],"needs":[{"id":"need-catalog","kind":"question","title":"Publish?","detail":"","project":"catalog","thread":{"environment":"studio","thread":"t1"},"request":"\(keptRequest)","questions":[{"id":"q1","question":"Publish?","options":[{"label":"Publish"},{"label":"Wait"}]}]}]}
@@ -726,6 +969,29 @@ private actor AnswerFixtureLink: BoardLink {
             answers.append(Sent(request: req, answer: map.values.first ?? ""))
             return Data(#"{"ok":true}"#.utf8)
         }
+        return Data("{}".utf8)
+    }
+}
+
+@MainActor private final class Replies { var values: [Bool] = [] }
+
+private actor ChatFixtureLink: BoardLink {
+    struct Chat: Sendable { var request: String; var text: String }
+    private var failures: [any Error]
+    private(set) var chats: [Chat] = []
+
+    init(failures: [any Error] = []) { self.failures = failures }
+
+    func fail(next errors: [any Error]) { failures = errors }
+
+    func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if method == "POST", path == "/v1/chat" || path == "/v1/thread" {
+            let fields = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
+            chats.append(Chat(request: fields?["request"] as? String ?? "", text: fields?["text"] as? String ?? ""))
+            if !failures.isEmpty { throw failures.removeFirst() }
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        if path == "/v1/snapshot" { return Data(#"{"version":1,"at":1,"projects":[]}"#.utf8) }
         return Data("{}".utf8)
     }
 }

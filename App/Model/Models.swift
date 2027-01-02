@@ -24,7 +24,7 @@ struct Snapshot: Decodable, Sendable {
     init(from decoder: any Decoder) throws {
         let f = try BoardFields(decoder)
         version = f.get("version", version); at = f.get("at", at); hub = f.get("hub", hub)
-        problem = f.get("problem", problem); needs = f.get("needs", needs)
+        problem = f.get("problem", problem); needs = f.get("needs", [ReadNeed]()).map(\.need)
         projects = f.get("projects", projects); updates = f.get("updates", updates); machines = f.get("machines", machines)
         layer = f.optional("layer"); agents = f.get("agents", agents); library = f.get("library", library)
         busy = f.get("busy", busy); failed = f.get("failed", failed); settings = f.get("settings", settings)
@@ -47,6 +47,9 @@ struct Need: Codable, Identifiable, Sendable {
     var questions: [Question]
     var request: String
 
+    /// Said by this app, and by the Board, for a question that couldn't be read.
+    static let unreadable = "This question couldn't be read here. Answer it in T3 Code."
+
     /// One single-select question with two short options and no descriptions: eligible for one-tap Undo send.
     var identity: String {
         [id, thread?.environment ?? "", thread?.thread ?? "", request]
@@ -59,6 +62,23 @@ struct Need: Codable, Identifiable, Sendable {
               options.allSatisfy({ $0.label.count <= 18 && ($0.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
         else { return nil }
         return (question, options)
+    }
+}
+
+/// One question in a form this app can't read must not hide the others. It stays in the list,
+/// in the same place, as a row that says so and points to T3 Code.
+private struct ReadNeed: Decodable {
+    var need: Need
+
+    init(from decoder: any Decoder) throws {
+        if let need = try? Need(from: decoder) { self.need = need; return }
+        let f = try? BoardFields(decoder)
+        let place = decoder.codingPath.last?.intValue ?? 0
+        let title = f?.get("title", "") ?? ""
+        need = Need(id: f?.get("id", "") ?? "", kind: "question", title: title.isEmpty ? "A question" : title,
+                    detail: Need.unreadable, project: f?.get("project", "") ?? "", thread: f?.optional("thread"),
+                    questions: [], request: "")
+        if need.id.isEmpty { need.id = "unreadable:\(place)" }
     }
 }
 

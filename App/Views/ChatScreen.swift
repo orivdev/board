@@ -14,16 +14,21 @@ struct ChatScreen: View {
     @State private var loaded = false
     @State private var problem: String?
     @State private var draft = ""
-    @State private var pending: (request: String, text: String, after: Int)?
+    @State private var pending: (text: String, after: Int)?
+    /// A send that may have arrived: the warning stays until the chat shows it or the same words are sent again.
+    @State private var unclear: (text: String, seen: Set<String>)?
+    /// Seconds iCloud asked to wait.
+    @State private var retryAfter: Double = 0
     @State private var agent: Agent?
     @State private var fresh = false
     @FocusState private var writing: Bool
     @State private var availableWidth: CGFloat = 0
 
     #if DEBUG
-    init(target: ChatTarget, title: String, sample: ChatView? = nil) {
+    init(target: ChatTarget, title: String, sample: ChatView? = nil, draft: String = "") {
         self.target = target; self.title = title; self.sample = sample
         if let sample { _chat = State(initialValue: sample); _loaded = State(initialValue: true) }
+        _draft = State(initialValue: draft)
     }
     #endif
 
@@ -152,6 +157,7 @@ struct ChatScreen: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: OrivSpacing.xs) {
+            if unclear != nil { Text(BoardModel.mayHaveArrivedText).font(Look.secondary).foregroundStyle(Look.warn) }
             if let problem { Text(problem).font(Look.secondary).foregroundStyle(Look.bad) }
             if let agent, agent != Agent(instanceId: chat.agent, model: chat.model), !chat.messages.isEmpty {
                 Text("\(agentName(agent.instanceId)) answers from your next message on, in this same chat.").font(Look.secondary).foregroundStyle(Look.ink3)
@@ -171,7 +177,7 @@ struct ChatScreen: View {
                     .padding(.vertical, 6)
                 Button("Send", systemImage: "arrow.up.circle.fill", action: send)
                     .labelStyle(.iconOnly).font(.title2).buttonStyle(.plain)
-                    .foregroundStyle(canSend ? Look.brandFill : Look.ink3.opacity(0.45)).disabled(!canSend)
+                    .foregroundStyle(canSend ? Self.sendColor : Look.ink3.opacity(0.45)).disabled(!canSend)
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
             .glassEffect(.regular.interactive(), in: .capsule)
@@ -183,36 +189,68 @@ struct ChatScreen: View {
 
     private var canSend: Bool { pending == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    /// Brand green reads at 7:1 or more on the composer in light and dark.
+    static let sendColor = Look.brand
+
+    /// Over iCloud each read is a round trip through another Mac, so an open chat reads less often.
+    static func pause(busy: Bool, cloud: Bool) -> Duration {
+        cloud ? .seconds(busy ? 5 : 15) : .seconds(busy ? 2 : 8)
+    }
+
     private func send() {
         guard canSend else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let request = UUID().uuidString
-        pending = (request, text, chat.messages.count)
+        pending = (text, chat.messages.count)
         draft = ""; problem = nil
+        // Other words don't settle an earlier send: its warning stays until the chat shows it.
+        if unclear?.text == text { unclear = nil }
         Task {
             do {
-                try await model.say(target, text, request: request, agent: agent, fresh: fresh)
+                // The same words after an unclear send keep their number, so the Board passes them on once.
+                try await model.sendChat(target, text, agent: agent, fresh: fresh)
                 agent = nil; fresh = false
                 await load()
-            } catch { problem = error.localizedDescription; draft = text; pending = nil }
+            } catch {
+                pending = nil
+                // Never over what was typed in the meantime.
+                if draft.isEmpty { draft = text }
+                if model.unclearSends[target]?.text == text { unclear = (text, Set(chat.messages.map(\.id))) } else { problem = error.localizedDescription }
+            }
         }
     }
 
     private func follow() async {
+        // Coming back to a chat whose last send may have arrived: say so again.
+        if let earlier = model.unclearSends[target] {
+            if unclear?.text != earlier.text { unclear = (earlier.text, []) }
+            if draft.isEmpty { draft = earlier.text }
+        } else { unclear = nil }
         while !Task.isCancelled {
             if !fresh, !loaded || BoardModel.someoneLooks { await load() }
-            try? await Task.sleep(for: .seconds(chat.working || pending != nil ? 2 : 8))
+            var pause = Self.pause(busy: chat.working || pending != nil, cloud: model.throughCloud)
+            if retryAfter > 0 { pause = max(pause, .seconds(retryAfter)); retryAfter = 0 }
+            try? await Task.sleep(for: pause)
         }
     }
 
     private func load() async {
         do {
             let new = try await model.chat(target)
-            if let sent = pending, new.messages.contains(where: { $0.mine && $0.text == sent.text && !chat.messages.map(\.id).contains($0.id) }) { pending = nil }
+            let known = Set(chat.messages.map(\.id))
+            if let sent = pending, new.messages.contains(where: { $0.mine && $0.text == sent.text && !known.contains($0.id) }) { pending = nil }
+            if let sent = unclear, new.messages.contains(where: { $0.mine && $0.text == sent.text && !sent.seen.contains($0.id) }) {
+                // It arrived: the words put back are no longer needed, and the same words again are a new message.
+                unclear = nil
+                model.settleUnclearSend(target)
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines) == sent.text { draft = "" }
+            }
             chat = new; loaded = true; problem = nil
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
-        } catch { problem = error.localizedDescription }
+        } catch {
+            problem = error.localizedDescription
+            retryAfter = (error as? BoardError)?.retryAfter ?? 0
+        }
     }
 }
 

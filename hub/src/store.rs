@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
 pub fn home() -> PathBuf {
+    // Tests never touch the owner's own Board files.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("oriv-board-test-{}", std::process::id()));
+    #[cfg(not(test))]
     std::env::var_os("ORIV_BOARD_HOME").map_or_else(
         || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".oriv-board"),
         PathBuf::from,
