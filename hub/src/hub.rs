@@ -63,6 +63,8 @@ struct Live {
     agents: Vec<AgentChoice>,
     last: HashMap<ThreadRef, (u64, String)>,
     questions: HashMap<ThreadRef, (String, Vec<Value>)>,
+    /// Sessions waiting for an answer whose question could not be read.
+    unreadable: HashSet<ThreadRef>,
     answers: u64,
     /// What a session's last reply asks the owner, when it ends with a question.
     asks: HashMap<ThreadRef, String>,
@@ -382,7 +384,11 @@ impl Hub {
                 threads.iter().filter(|t| t["waitingForInput"] == true).map(|t| ThreadRef { environment: environment.clone(), thread: text(&t["threadId"]) })
             }).collect()
         };
-        self.live.lock().unwrap().questions.retain(|at, _| asking.contains(at));
+        {
+            let mut live = self.live.lock().unwrap();
+            live.questions.retain(|at, _| asking.contains(at));
+            live.unreadable.retain(|at| asking.contains(at));
+        }
         for at in asking {
             let (known, answers) = {
                 let live = self.live.lock().unwrap();
@@ -391,8 +397,10 @@ impl Hub {
             let found = pending_question(known, |action, request| call(&at, action, request));
             let mut live = self.live.lock().unwrap();
             match found {
-                Ok(Some(question)) if live.answers == answers => { live.questions.insert(at, question); }
-                Ok(None) if live.answers == answers => { live.questions.remove(&at); }
+                Ok(Some(question)) if live.answers == answers => { live.unreadable.remove(&at); live.questions.insert(at, question); }
+                Ok(None) if live.answers == answers => { live.unreadable.remove(&at); live.questions.remove(&at); }
+                // Without a good earlier read, say that something waits rather than nothing.
+                Err(_) if !live.questions.contains_key(&at) => { live.unreadable.insert(at); }
                 _ => {}
             }
         }
@@ -528,6 +536,9 @@ impl Hub {
                 let state = session_state(t);
                 if let Some((request, questions)) = live.questions.get(&at) {
                     needs.push(Need { id: request.clone(), kind: "question".into(), title: text(&t["title"]), detail: "Waiting for your answer".into(), project: project.clone(), thread: Some(at.clone()), questions: questions.clone(), request: request.clone() });
+                } else if live.unreadable.contains(&at) {
+                    // No questions and no request: older apps show it as a row to open, and nothing can be answered from it.
+                    needs.push(Need { id: format!("unreadable:{}", at.thread), kind: "question".into(), title: text(&t["title"]), detail: UNREADABLE.into(), project: project.clone(), thread: Some(at.clone()), ..Default::default() });
                 } else if state == "failed" && updated + DAY > now_ms() && t["settled"] != true {
                     needs.push(Need { id: format!("failed:{}:{updated}", at.thread), kind: "failed".into(), title: text(&t["title"]), detail: "Stopped because of an error".into(), project: project.clone(), thread: Some(at.clone()), ..Default::default() });
                 }
@@ -1079,6 +1090,8 @@ fn apply_settings_patch(config: &mut Config, patch: Value) -> Result<(), String>
 }
 
 const ANSWERED: &str = "This question was already answered. Open the chat to see.";
+/// Shown in place of a waiting question that T3 Code did not let the Board read.
+const UNREADABLE: &str = "This question couldn't be read here. Answer it in T3 Code.";
 
 fn answer_result(result: Result<Value, t3::Error>) -> Result<(), chief::Delivery> {
     use chief::Delivery::{NotSent, Uncertain};
@@ -1344,6 +1357,34 @@ mod tests {
         assert_eq!(restarted.send(&at, "deploy it", "n2"), Ok(()));
         assert_eq!(sent.load(Ordering::SeqCst), 2);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_waiting_question_that_cannot_be_read_is_still_shown() {
+        let hub = fixture_hub(T3Access::default());
+        let at = ThreadRef { environment: "e".into(), thread: "t".into() };
+        hub.live.lock().unwrap().threads.insert("e".into(), vec![json!({ "threadId": "t", "title": "Ship it", "waitingForInput": true })]);
+        hub.collect_questions(|_, action, _| match action {
+            "list" => Ok(json!({ "requests": [{ "requestId": "r1" }] })),
+            _ => Ok(json!({ "questions": "not a list" })),
+        });
+        let needs = hub.picture().needs;
+        assert_eq!(needs.len(), 1);
+        assert_eq!(needs[0].kind, "question");
+        assert!(needs[0].questions.is_empty());
+        assert!(needs[0].thread.as_ref() == Some(&at));
+        assert_eq!(needs[0].detail, UNREADABLE);
+        // Once it can be read, it is an ordinary question again.
+        hub.collect_questions(|_, action, _| match action {
+            "list" => Ok(json!({ "requests": [{ "requestId": "r1" }] })),
+            _ => Ok(json!({ "questions": [{ "question": "Ship?" }] })),
+        });
+        let needs = hub.picture().needs;
+        assert_eq!(needs.len(), 1);
+        assert_eq!(needs[0].questions.len(), 1);
+        hub.live.lock().unwrap().threads.insert("e".into(), vec![json!({ "threadId": "t", "waitingForInput": false })]);
+        hub.collect_questions(|_, _, _| unreachable!());
+        assert!(hub.picture().needs.is_empty());
     }
 
     #[test]
