@@ -598,6 +598,31 @@ import Testing
         #expect(chats[0].text == chats[1].text)
     }
 
+    @Test func oneQuestionInAnUnexpectedFormLeavesTheOthers() async throws {
+        let good = #"{"id":"need-catalog","kind":"question","title":"Publish?","detail":"","project":"catalog","thread":{"environment":"studio","thread":"t1"},"request":"req-1","questions":[{"id":"q1","question":"Publish the winter page now, or wait for the photos?","options":[{"label":"Publish"},{"label":"Wait"}],"allowCustomAnswer":true}]}"#
+        let odd = #"{"id":"need-shop","kind":"question","title":"Which size?","detail":"","project":"shop","thread":{"environment":"studio","thread":"t2"},"request":"req-2","questions":[{"id":"q1","question":7}]}"#
+        let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(#"{"version":1,"at":1,"projects":[],"needs":[\#(good),\#(odd)]}"#.utf8))
+        #expect(snapshot.needs.count == 2)
+        #expect(snapshot.needs.first?.quickQuestion != nil)
+        let skipped = try #require(snapshot.needs.last)
+        #expect(skipped.questions.isEmpty)
+        #expect(skipped.project == "shop")
+        #expect(skipped.thread == ThreadRef(environment: "studio", thread: "t2"))
+        #expect(!skipped.detail.isEmpty)
+
+        let clock = FakeClock()
+        let link = AnswerFixtureLink(snapshot: #"{"version":1,"at":1,"projects":[],"needs":[\#(good),\#(odd)]}"#)
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        await model.refresh()
+        #expect(model.pendingAnswers[need.identity] != nil)
+        #expect(model.answerNotice == nil)
+        clock.fireAll()
+        await waitUntil { await link.answers.count == 1 && !model.hasActiveAnswers }
+        #expect(await link.answers.first?.answer == "Publish")
+    }
+
     @Test func leavingTheAppKeepsTheRestOfTheUndoTime() async throws {
         let clock = FakeClock()
         let link = AnswerFixtureLink()
@@ -705,6 +730,42 @@ import Testing
         #expect(chats[8].request != chats[7].request)
         #expect(!BoardModel.mayHaveArrived(BoardError(text: "You're offline", outcome: .refused)))
         #expect(BoardModel.mayHaveArrived(BoardError(text: "Late", status: BoardError.unclearStatus)))
+    }
+
+    @Test func anOlderPictureNeverSaysNothingNeedsYou() {
+        #expect(TodayView.heading(asks: 0, chiefWaiting: false, upToDate: true, failing: false) == "Nothing needs you")
+        #expect(TodayView.heading(asks: 0, chiefWaiting: false, upToDate: false, failing: false) == "Checking…")
+        #expect(TodayView.heading(asks: 0, chiefWaiting: true, upToDate: false, failing: true) == "Can't check right now")
+        #expect(TodayView.heading(asks: 2, chiefWaiting: false, upToDate: false, failing: true) == "Two things need you")
+        let now = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: .now)!
+        let earlier = now.addingTimeInterval(-3600)
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
+        let time = Look.clock(earlier)
+        #expect(TodayView.lede(asks: 0, upToDate: true, at: earlier.timeIntervalSince1970 * 1000, now: now) == "Your agents are working quietly.")
+        #expect(TodayView.lede(asks: 0, upToDate: false, at: earlier.timeIntervalSince1970 * 1000, now: now) == "As of \(time), nothing needed you.")
+        #expect(TodayView.lede(asks: 1, upToDate: false, at: earlier.timeIntervalSince1970 * 1000, now: now) == "As of \(time).")
+        #expect(Look.when(yesterday, now: now) == "\(Look.clock(yesterday)) yesterday")
+        let older = Calendar.current.date(byAdding: .day, value: -5, to: now)!
+        #expect(Look.when(older, now: now).hasPrefix("\(Look.clock(older)), "))
+    }
+
+    @Test func thePictureIsCurrentOnlyAfterARefreshThatWorked() async {
+        let link = OvertakenLink()
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let model = BoardModel(testLink: link, address: "fixture", storage: storage)
+        #expect(!model.upToDate)
+        let first = Task { await model.refresh() }
+        await waitUntil { await link.started == 1 }
+        await link.reply(1, hub: "Fixture")
+        await first.value
+        #expect(model.upToDate)
+        let second = Task { await model.refresh() }
+        await waitUntil { await link.started == 2 }
+        await link.fail(2, BoardError(text: "You're offline", outcome: .refused))
+        await second.value
+        #expect(!model.upToDate)
+        #expect(model.problem == "You're offline")
     }
 
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
@@ -820,13 +881,15 @@ private actor AnswerFixtureLink: BoardLink {
     var keepNeedInSnapshot: Bool
     var keptRequest: String = "req-1"
     var sendGate: FakeClock?
+    var snapshot: String?
     private(set) var answers: [Sent] = []
     private(set) var calls = 0
 
-    init(failError: (any Error)? = nil, keepNeedInSnapshot: Bool = false, sendGate: FakeClock? = nil) {
+    init(failError: (any Error)? = nil, keepNeedInSnapshot: Bool = false, sendGate: FakeClock? = nil, snapshot: String? = nil) {
         self.failError = failError
         self.keepNeedInSnapshot = keepNeedInSnapshot
         self.sendGate = sendGate
+        self.snapshot = snapshot
     }
 
     func setKeepNeed(_ keep: Bool, request: String = "req-1") {
@@ -838,6 +901,7 @@ private actor AnswerFixtureLink: BoardLink {
 
     func call(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if path == "/v1/snapshot" {
+            if let snapshot { return Data(snapshot.utf8) }
             if keepNeedInSnapshot {
                 let json = """
                 {"version":1,"at":1,"projects":[],"needs":[{"id":"need-catalog","kind":"question","title":"Publish?","detail":"","project":"catalog","thread":{"environment":"studio","thread":"t1"},"request":"\(keptRequest)","questions":[{"id":"q1","question":"Publish?","options":[{"label":"Publish"},{"label":"Wait"}]}]}]}

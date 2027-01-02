@@ -42,6 +42,8 @@ final class BoardModel {
     /// Chat messages that may have arrived. The same words again to the same chat reuse the number,
     /// so the Board passes them on once.
     private(set) var unclearSends: [ChatTarget: UnclearSend] = [:]
+    /// False until the first refresh succeeds and while refreshes fail: the picture may be old.
+    private(set) var upToDate = false
     var chiefEnabled: Bool { board.chief?.on == true }
     var visibleNeeds: [Need] { board.needs.filter { !answeredRequests.contains(Self.answerKey($0)) } }
     var hasActiveAnswers: Bool { !pendingAnswers.isEmpty || !inflightSends.isEmpty }
@@ -101,6 +103,7 @@ final class BoardModel {
             if state == .answers, let pending = SampleBoard.pendingAnswer(for: sample) {
                 pendingAnswers[pending.key] = pending
             }
+            upToDate = true
             phase = .ready
             Look.share(board.projects.map(\.name))
             return
@@ -111,9 +114,10 @@ final class BoardModel {
     }
 
     #if DEBUG && os(macOS)
-    init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil, sampleAddress: String? = nil) {
+    init(picture: Snapshot, problem: String? = nil, pendingAnswer: PendingAnswer? = nil, sampleAddress: String? = nil, upToDate: Bool = true) {
         board = picture
         self.problem = problem
+        self.upToDate = upToDate
         self.fixtureAddress = sampleAddress ?? ""
         storageDirectory = .temporaryDirectory.appending(path: UUID().uuidString)
         self.sampleMode = sampleAddress != nil
@@ -136,6 +140,7 @@ final class BoardModel {
     #if DEBUG
     func setSampleBoard(_ snapshot: Snapshot) {
         board = snapshot
+        upToDate = true
         reconcilePendingAnswers()
     }
 
@@ -282,6 +287,7 @@ final class BoardModel {
         answeredRequests.removeAll()
         uncertainAnswers.removeAll()
         unclearSends.removeAll()
+        upToDate = false
         startRelay()
         board = Snapshot()
         phase = .unpaired
@@ -322,6 +328,7 @@ final class BoardModel {
             var latest = try JSONDecoder().decode(Snapshot.self, from: data)
             guard latest.at > 0 else {
                 problem = latest.problem.isEmpty ? nil : latest.problem
+                upToDate = false
                 return
             }
             let reported = Set(latest.needs.map(Self.answerKey))
@@ -336,16 +343,19 @@ final class BoardModel {
             reconcilePendingAnswers()
             if !chiefEnabled || board.chief?.omittedCount == 0 { chiefPending = nil }
             problem = board.problem.isEmpty ? nil : board.problem
+            upToDate = true
             phase = .ready
         } catch is CancellationError {
         } catch let error as BoardError {
             guard connected == connection, number == refreshNumber else { return }
             if error.unpaired { disconnect() }
             problem = error.unpaired ? "This device was removed from the Board. Connect it again with a new code." : error.text
+            upToDate = false
         } catch let error as URLError where error.code == .cancelled {
         } catch {
             guard connected == connection, number == refreshNumber else { return }
             problem = "The Board's answer could not be read. The app or the Board may need an update."
+            upToDate = false
         }
     }
 

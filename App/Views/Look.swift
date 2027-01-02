@@ -93,6 +93,18 @@ enum Look {
 
     static func clock(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
 
+    /// "14:05", "14:05 yesterday" or "14:05, 28 Dec": the day too when it isn't today.
+    static func when(_ date: Date, now: Date = .now) -> String {
+        let time = clock(date)
+        let cal = Calendar.current
+        if cal.isDate(date, inSameDayAs: now) { return time }
+        if let yesterday = cal.date(byAdding: .day, value: -1, to: now), cal.isDate(date, inSameDayAs: yesterday) { return "\(time) yesterday" }
+        return "\(time), \(date.formatted(.dateTime.day().month(.abbreviated)))"
+    }
+
+    /// "As of 14:05", with the day when it isn't today.
+    static func asOf(_ date: Date, now: Date = .now) -> String { "As of \(when(date, now: now))" }
+
     static func upcoming(_ date: Date) -> String {
         let time = clock(date)
         let cal = Calendar.current
