@@ -1,6 +1,9 @@
 import Foundation
 @testable import OrivBoard
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 import Testing
 
 @MainActor struct BoardTests {
@@ -263,7 +266,7 @@ import Testing
 
         var flushFinished = false
         let flushTask = Task { @MainActor in
-            await model.flushPendingAnswersForBackground()
+            await model.finishPendingAnswers()
             flushFinished = true
         }
         await Task.yield()
@@ -305,14 +308,16 @@ import Testing
         await Task.yield()
     }
 
-    @Test func quickAnswerBackgroundFlushSendsQueuedImmediatelyOnce() async throws {
+    // When iOS ends the background time early, queued answers go at once, once.
+    @Test func quickAnswerBackgroundTimeRunningOutSendsQueuedImmediatelyOnce() async throws {
         let clock = FakeClock()
         let link = AnswerFixtureLink()
         let (model, need) = makeModel(link: link, clock: clock)
 
         model.queueQuickAnswer(need, option: need.questions[0].options![0])
         await clock.waitUntilSleeping()
-        await model.flushPendingAnswersForBackground()
+        model.sendPendingAnswersNow()
+        await model.finishPendingAnswers()
 
         let sent = await link.answers
         #expect(sent.count == 1)
@@ -593,6 +598,79 @@ import Testing
         #expect(chats[0].text == chats[1].text)
     }
 
+    @Test func leavingTheAppKeepsTheRestOfTheUndoTime() async throws {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink()
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let leaving = Task { await model.finishPendingAnswers() }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await link.answers.isEmpty)
+        #expect(model.pendingAnswers[need.identity]?.sending == false)
+        clock.fireAll()
+        await leaving.value
+        #expect(await link.answers.count == 1)
+    }
+
+    @Test func undoStillWorksAfterLeavingTheApp() async throws {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink()
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let leaving = Task { await model.finishPendingAnswers() }
+        for _ in 0..<20 { await Task.yield() }
+        model.undoQuickAnswer(need.identity)
+        await leaving.value
+        clock.fireAll()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await link.answers.isEmpty)
+    }
+
+    #if os(macOS)
+    @Test func quittingTheMacSendsAQueuedAnswerFirst() async throws {
+        let clock = FakeClock()
+        let link = AnswerFixtureLink()
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let delegate = AppDelegate()
+        delegate.model = model
+        let quit = Replies()
+        delegate.replyToQuit = { quit.values.append($0) }
+        let reply = (delegate as NSApplicationDelegate).applicationShouldTerminate?(NSApplication.shared)
+        #expect(reply == .terminateLater)
+        await waitUntil { quit.values == [true] }
+        #expect(await link.answers.map(\.answer) == ["Publish"])
+        #expect(!model.hasActiveAnswers)
+        #expect((delegate as NSApplicationDelegate).applicationShouldTerminate?(NSApplication.shared) == .terminateNow)
+    }
+
+    @Test func quittingWaitsOnlyALittleForASlowAnswer() async throws {
+        let clock = FakeClock()
+        let sendGate = FakeClock()
+        let link = AnswerFixtureLink(sendGate: sendGate)
+        let (model, need) = makeModel(link: link, clock: clock)
+        model.queueQuickAnswer(need, option: need.questions[0].options![0])
+        await clock.waitUntilSleeping()
+        let delegate = AppDelegate()
+        delegate.model = model
+        let quit = Replies()
+        delegate.replyToQuit = { quit.values.append($0) }
+        #expect((delegate as NSApplicationDelegate).applicationShouldTerminate?(NSApplication.shared) == .terminateLater)
+        await sendGate.waitUntilSleeping()
+        await clock.waitUntilSleeping()
+        #expect(clock.durations.last == .seconds(10))
+        #expect(quit.values.isEmpty)
+        clock.fireAll()
+        await waitUntil { quit.values == [true] }
+        // It may be on its way: the mark that says so is already saved.
+        #expect(BoardModel(testLink: link, address: "fixture", storage: model.storageForTests).isUncertainAnswer(need))
+        sendGate.fireAll()
+    }
+    #endif
+
     @Test func sendingTheSameWordsAfterAnUnclearSendKeepsTheNumber() async throws {
         let unclear = BoardError(text: "The Board isn't answering")
         let link = ChatFixtureLink(failures: [unclear, unclear])
@@ -782,6 +860,7 @@ private actor AnswerFixtureLink: BoardLink {
     }
 }
 
+@MainActor private final class Replies { var values: [Bool] = [] }
 
 private actor ChatFixtureLink: BoardLink {
     struct Chat: Sendable { var request: String; var text: String }

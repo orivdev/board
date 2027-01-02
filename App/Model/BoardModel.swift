@@ -122,6 +122,8 @@ final class BoardModel {
         Look.share(board.projects.map(\.name))
     }
 
+    var storageForTests: URL { storageDirectory }
+
     init(testLink: any BoardLink, address: String, storage: URL) {
         phase = .ready
         link = testLink
@@ -764,12 +766,31 @@ final class BoardModel {
         pendingAnswers.removeValue(forKey: key)
     }
 
-    func flushPendingAnswersForBackground() async {
+    /// Leaving the app: each quick answer keeps the rest of its 5 seconds, so Undo still works, then goes.
+    func finishPendingAnswers() async {
+        while let (key, task) = answerTasks.first {
+            await task.value
+            if answerTasks[key] == task { answerTasks.removeValue(forKey: key) }
+        }
+        while let task = inflightSends.values.first { await task.value }
+    }
+
+    /// At most `limit`. An answer still on its way then keeps its saved "may have been sent" mark.
+    func finishPendingAnswers(within limit: Duration) async {
+        let wait = self.wait
+        await withCheckedContinuation { (finished: CheckedContinuation<Void, Never>) in
+            let first = FirstOf(finished)
+            Task { @MainActor in await self.finishPendingAnswers(); first.end() }
+            Task { try? await wait(limit); first.end() }
+        }
+    }
+
+    /// When there's no time left: sends every queued quick answer now.
+    func sendPendingAnswersNow() {
         for item in Array(pendingAnswers.values) where !item.sending {
             answerTasks.removeValue(forKey: item.key)?.cancel()
             if let need = board.needs.first(where: { Self.answerKey($0) == item.key }) { startQuickSend(need) }
         }
-        for task in Array(inflightSends.values) { await task.value }
     }
 
     private func startQuickSend(_ shown: Need) {
@@ -953,6 +974,14 @@ final class BoardModel {
         try await send("PUT", "/v1/library", library)
         board.library = library
     }
+}
+
+/// Resumes once, for whichever finishes first.
+private final class FirstOf: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Void, Never>?
+    init(_ waiting: CheckedContinuation<Void, Never>) { self.waiting = waiting }
+    func end() { lock.withLock { let next = waiting; waiting = nil; return next }?.resume() }
 }
 
 enum ChatTarget: Hashable {

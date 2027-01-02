@@ -68,10 +68,11 @@ struct OrivBoardApp: App {
             AppLock { RootView() }.environment(model)
                 .onChange(of: phase) { _, now in
                     guard now == .background, model.hasActiveAnswers else { return }
+                    // Quick answers keep the rest of their Undo time. If iOS ends the time early, they go at once.
                     let guardTask = BackgroundTaskGuard()
-                    guardTask.begin()
+                    guardTask.begin { model.sendPendingAnswersNow() }
                     Task {
-                        await model.flushPendingAnswersForBackground()
+                        await model.finishPendingAnswers()
                         guardTask.end()
                     }
                 }
@@ -84,9 +85,12 @@ struct OrivBoardApp: App {
 @MainActor private final class BackgroundTaskGuard {
     private var id: UIBackgroundTaskIdentifier = .invalid
 
-    func begin() {
+    func begin(running out: @escaping @MainActor () -> Void) {
         id = UIApplication.shared.beginBackgroundTask(withName: "SendPendingAnswers") { [weak self] in
-            Task { @MainActor in self?.end() }
+            MainActor.assumeIsolated {
+                out()
+                self?.end()
+            }
         }
     }
 
@@ -112,6 +116,21 @@ struct OrivBoardApp: App {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { model?.relaying != true }
+
+    /// Lets the app end once queued quick answers are on their way. Tests replace it.
+    var replyToQuit: @MainActor (Bool) -> Void = { NSApplication.shared.reply(toApplicationShouldTerminate: $0) }
+
+    /// Quitting, or closing the window on a Mac that doesn't pass messages on, sends queued quick answers
+    /// first, waiting at most 10 seconds. One still on its way keeps its "may have been sent" mark.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, model.hasActiveAnswers else { return .terminateNow }
+        model.sendPendingAnswersNow()
+        Task {
+            await model.finishPendingAnswers(within: .seconds(10))
+            replyToQuit(true)
+        }
+        return .terminateLater
+    }
 }
 
 struct BoardCommands: Commands {
