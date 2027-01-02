@@ -20,6 +20,18 @@ enum Cloud {
     /// A request older than this is dropped, so nothing happens long after you asked for it.
     static let patience: TimeInterval = 45
 
+    /// How long to wait before looking for a reply again: short at first, so a quick reply shows
+    /// quickly, then longer, and never shorter than iCloud asked for.
+    static func replyPause(after lookups: Int, retryAfter: Double? = nil) -> Duration {
+        let grown = min(4, 0.5 * pow(1.5, Double(lookups)))
+        return .milliseconds(Int(max(grown, retryAfter ?? 0) * 1000))
+    }
+
+    /// iCloud is slowing us down and says for how long. Nothing was saved.
+    static func slowedDown(_ error: CKError) -> Double? {
+        [.requestRateLimited, .zoneBusy, .serviceUnavailable].contains(error.code) ? error.retryAfterSeconds ?? 0 : nil
+    }
+
     static func pack(_ data: Data) throws -> Data { data.isEmpty ? data : try (data as NSData).compressed(using: .zlib) as Data }
     static func unpack(_ data: Data) throws -> Data { data.isEmpty ? data : try (data as NSData).decompressed(using: .zlib) as Data }
 
@@ -57,6 +69,10 @@ struct CloudLink: BoardLink {
             _ = try await database.save(request)
         } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
             throw BoardError(text: "No Mac is passing messages on yet. On a Mac that reaches the Board, switch on Settings, iCloud link.", outcome: .refused)
+        } catch let error as CKError where Cloud.slowedDown(error) != nil {
+            let seconds = Cloud.slowedDown(error) ?? 0
+            throw BoardError(text: seconds > 0 ? "iCloud asked to wait \(Int(seconds.rounded(.up))) seconds. Try again then." : "iCloud is busy. Try again in a moment.",
+                             outcome: .refused, retryAfter: seconds)
         } catch let error as CKError {
             switch error.code {
             case .notAuthenticated:
@@ -71,9 +87,22 @@ struct CloudLink: BoardLink {
         }
         let answer = CKRecord.ID(recordName: "reply-\(id)", zoneID: Cloud.zone.zoneID)
         let started = ContinuousClock.now
+        var lookups = 0, asked: Double?
         while ContinuousClock.now - started < .seconds(Cloud.patience) {
-            try await Task.sleep(for: .milliseconds(900))
-            guard let record = try? await database.record(for: answer) else { continue }
+            do {
+                try await Task.sleep(for: Cloud.replyPause(after: lookups, retryAfter: asked))
+            } catch {
+                // Nobody waits for this any more: take the request and any reply away.
+                let asked = request.recordID
+                Task.detached { _ = try? await database.deleteRecord(withID: asked); _ = try? await database.deleteRecord(withID: answer) }
+                throw error
+            }
+            lookups += 1
+            let record: CKRecord
+            do { record = try await database.record(for: answer); asked = nil } catch {
+                asked = (error as? CKError)?.retryAfterSeconds
+                continue
+            }
             Task { try? await database.deleteRecord(withID: answer) }
             let status = record.encryptedValues["status"] as Int? ?? 0
             let data = try Cloud.unpack(record.encryptedValues["body"] as Data? ?? Data())

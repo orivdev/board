@@ -768,6 +768,20 @@ import Testing
         #expect(model.problem == "You're offline")
     }
 
+    @Test func iCloudRepliesAreLookedForLessOftenButQuicklyAtFirst() {
+        #expect(Cloud.replyPause(after: 0) <= .milliseconds(500))
+        #expect(Cloud.replyPause(after: 1) > Cloud.replyPause(after: 0))
+        #expect(Cloud.replyPause(after: 40) == .seconds(4))
+        #expect(Cloud.replyPause(after: 0, retryAfter: 12) == .seconds(12))
+        var waited = Duration.zero, lookups = 0
+        while waited < .seconds(Cloud.patience) { waited += Cloud.replyPause(after: lookups); lookups += 1 }
+        // A fixed 0.9 s beat made 50 lookups in the same time.
+        #expect(lookups <= 16)
+        #expect(Cloud.replyPause(after: 0) + Cloud.replyPause(after: 1) + Cloud.replyPause(after: 2) < .seconds(3))
+        #expect(ChatScreen.pause(busy: true, cloud: true) > ChatScreen.pause(busy: true, cloud: false))
+        #expect(ChatScreen.pause(busy: false, cloud: true) > ChatScreen.pause(busy: false, cloud: false))
+    }
+
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
         Need(
             id: "need-catalog", kind: "question", title: "Publish winter page?", detail: "",

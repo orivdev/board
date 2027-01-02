@@ -17,6 +17,8 @@ struct ChatScreen: View {
     @State private var pending: (text: String, after: Int)?
     /// A send that may have arrived: the warning stays until the chat shows it or the next send.
     @State private var unclear: (text: String, seen: Set<String>)?
+    /// Seconds iCloud asked to wait.
+    @State private var retryAfter: Double = 0
     @State private var agent: Agent?
     @State private var fresh = false
     @FocusState private var writing: Bool
@@ -186,6 +188,11 @@ struct ChatScreen: View {
 
     private var canSend: Bool { pending == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    /// Over iCloud each read is a round trip through another Mac, so an open chat reads less often.
+    static func pause(busy: Bool, cloud: Bool) -> Duration {
+        cloud ? .seconds(busy ? 5 : 15) : .seconds(busy ? 2 : 8)
+    }
+
     private func send() {
         guard canSend else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,7 +221,9 @@ struct ChatScreen: View {
         } else { unclear = nil }
         while !Task.isCancelled {
             if !fresh, !loaded || BoardModel.someoneLooks { await load() }
-            try? await Task.sleep(for: .seconds(chat.working || pending != nil ? 2 : 8))
+            var pause = Self.pause(busy: chat.working || pending != nil, cloud: model.throughCloud)
+            if retryAfter > 0 { pause = max(pause, .seconds(retryAfter)); retryAfter = 0 }
+            try? await Task.sleep(for: pause)
         }
     }
 
@@ -232,7 +241,10 @@ struct ChatScreen: View {
             chat = new; loaded = true; problem = nil
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
-        } catch { problem = error.localizedDescription }
+        } catch {
+            problem = error.localizedDescription
+            retryAfter = (error as? BoardError)?.retryAfter ?? 0
+        }
     }
 }
 

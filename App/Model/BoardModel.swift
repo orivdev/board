@@ -54,6 +54,8 @@ final class BoardModel {
     @ObservationIgnored var now: () -> Date = { .now }
     @ObservationIgnored private var connection = 0
     @ObservationIgnored private var refreshNumber = 0
+    /// Seconds iCloud last asked this device to wait.
+    @ObservationIgnored private var slowDown: Double = 0
     @ObservationIgnored private var settingsTask: Task<Void, Never>?
     private var nextSettings: [BoardSettings.Change] = []
     private var settingsInFlight: BoardSettings.Change?
@@ -300,7 +302,9 @@ final class BoardModel {
         #endif
         while !Task.isCancelled {
             if link != nil, board.at == 0 || Self.someoneLooks { await refresh() }
-            try? await Task.sleep(for: .seconds(throughCloud ? 12 : board.busy.isEmpty ? 6 : 2))
+            // When iCloud asks for a pause, it gets one.
+            try? await Task.sleep(for: .seconds(max(slowDown, throughCloud ? 12 : board.busy.isEmpty ? 6 : 2)))
+            slowDown = 0
         }
     }
 
@@ -351,6 +355,7 @@ final class BoardModel {
             if error.unpaired { disconnect() }
             problem = error.unpaired ? "This device was removed from the Board. Connect it again with a new code." : error.text
             upToDate = false
+            slowDown = error.retryAfter ?? 0
         } catch let error as URLError where error.code == .cancelled {
         } catch {
             guard connected == connection, number == refreshNumber else { return }
