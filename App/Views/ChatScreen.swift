@@ -15,7 +15,7 @@ struct ChatScreen: View {
     @State private var problem: String?
     @State private var draft = ""
     @State private var pending: (text: String, after: Int)?
-    /// A send that may have arrived: the warning stays until the chat shows it or the next send.
+    /// A send that may have arrived: the warning stays until the chat shows it or the same words are sent again.
     @State private var unclear: (text: String, seen: Set<String>)?
     /// Seconds iCloud asked to wait.
     @State private var retryAfter: Double = 0
@@ -201,7 +201,9 @@ struct ChatScreen: View {
         guard canSend else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         pending = (text, chat.messages.count)
-        draft = ""; problem = nil; unclear = nil
+        draft = ""; problem = nil
+        // Other words don't settle an earlier send: its warning stays until the chat shows it.
+        if unclear?.text == text { unclear = nil }
         Task {
             do {
                 // The same words after an unclear send keep their number, so the Board passes them on once.

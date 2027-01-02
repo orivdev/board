@@ -24,7 +24,7 @@ Threads pile up quickly, so the Board is strict about them:
 
 - Each chat message, and each "Hand over task", carries a number. When a send gets no clear answer, the app says it may have arrived and keeps the number: sending the same words again to the same chat reuses it. The Board remembers the numbers it passed on for 30 days in `board.json`, also across a restart, and answers a repeat as it did the first time, without passing it on again. Changed words are a new message.
 - A one-tap answer waits 5 seconds so you can undo it. On iPhone, leaving the app doesn't cut that short: the app waits out the rest, then sends it, unless iOS ends its background time first. On the Mac, quitting, or closing the window on a Mac that doesn't pass messages on, sends it first and waits at most 10 seconds. An answer whose outcome isn't known is marked "may already have been sent" until the Board shows it is settled.
-- Today says "Nothing needs you" only for a current picture. Until the first refresh works, and while refreshes fail, it says it is checking, or can't check, and from when the picture is.
+- Today says "Nothing needs you" only for a current picture. Until the first refresh works, while refreshes fail, and while the Board can't read T3 Code on a machine, it says it is checking, or can't check, and from when the picture is.
 - A waiting question that can't be read, by the Board or by the app, still shows as a row that says so and points to T3 Code. The other questions stay.
 
 ## Keeping track

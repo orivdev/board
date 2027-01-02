@@ -42,7 +42,8 @@ final class BoardModel {
     /// Chat messages that may have arrived. The same words again to the same chat reuse the number,
     /// so the Board passes them on once.
     private(set) var unclearSends: [ChatTarget: UnclearSend] = [:]
-    /// False until the first refresh succeeds and while refreshes fail: the picture may be old.
+    /// False until the first refresh succeeds, while refreshes fail, and while the Board can't read a machine:
+    /// the picture may be old.
     private(set) var upToDate = false
     var chiefEnabled: Bool { board.chief?.on == true }
     var visibleNeeds: [Need] { board.needs.filter { !answeredRequests.contains(Self.answerKey($0)) } }
@@ -347,7 +348,8 @@ final class BoardModel {
             reconcilePendingAnswers()
             if !chiefEnabled || board.chief?.omittedCount == 0 { chiefPending = nil }
             problem = board.problem.isEmpty ? nil : board.problem
-            upToDate = true
+            // The Board answered, but it couldn't read T3 Code or one of the machines: a question may be missing.
+            upToDate = board.problem.isEmpty
             phase = .ready
         } catch is CancellationError {
         } catch let error as BoardError {

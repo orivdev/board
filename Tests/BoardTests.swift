@@ -766,6 +766,13 @@ import Testing
         await second.value
         #expect(!model.upToDate)
         #expect(model.problem == "You're offline")
+        // The Board answers, but it can't read one of the machines: a question may be missing.
+        let third = Task { await model.refresh() }
+        await waitUntil { await link.started == 3 }
+        await link.reply(3, data: Data(#"{"version":1,"at":1,"problem":"Studio is not answering. Showing what it last said.","projects":[]}"#.utf8))
+        await third.value
+        #expect(!model.upToDate)
+        #expect(model.problem?.hasPrefix("Studio") == true)
     }
 
     @Test func iCloudRepliesAreLookedForLessOftenButQuicklyAtFirst() {
