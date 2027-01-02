@@ -663,8 +663,9 @@ struct LiveStep: View {
     var body: some View {
         if !text.isEmpty {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
+                // Pulses once when the step changes, and not at all with Reduce Motion.
                 Image(systemName: "circle.fill").font(.system(size: 7)).foregroundStyle(color)
-                    .symbolEffect(.pulse, isActive: !reduceMotion).accessibilityHidden(true)
+                    .symbolEffect(.pulse, options: .nonRepeating, value: reduceMotion ? "" : text).accessibilityHidden(true)
                 Text(text).font(Look.secondary).foregroundStyle(Look.ink2).lineLimit(lines).multilineTextAlignment(.leading)
             }
             .accessibilityElement(children: .combine).accessibilityLabel("Right now: \(text)")
