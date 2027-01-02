@@ -782,6 +782,34 @@ import Testing
         #expect(ChatScreen.pause(busy: false, cloud: true) > ChatScreen.pause(busy: false, cloud: false))
     }
 
+    #if os(macOS)
+    @Test func theSendArrowStandsOutInLightAndDark() {
+        for dark in [false, true] {
+            for surface in [Look.surface, Look.canvas, Look.inset] {
+                #expect(contrast(ChatScreen.sendColor, surface, dark: dark) >= 4.5)
+            }
+        }
+    }
+
+    private func contrast(_ a: Color, _ b: Color, dark: Bool) -> Double {
+        var ratio = 0.0
+        NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
+            func linear(_ part: CGFloat) -> Double {
+                let value = Double(part)
+                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            func light(_ color: Color) -> Double {
+                let c = NSColor(color).usingColorSpace(.sRGB)!
+                let red = 0.2126 * linear(c.redComponent), green = 0.7152 * linear(c.greenComponent)
+                return red + green + 0.0722 * linear(c.blueComponent)
+            }
+            let (x, y) = (light(a), light(b))
+            ratio = (max(x, y) + 0.05) / (min(x, y) + 0.05)
+        }
+        return ratio
+    }
+    #endif
+
     private func makeNeed(request: String, options: [Question.Option], multiSelect: Bool? = nil) -> Need {
         Need(
             id: "need-catalog", kind: "question", title: "Publish winter page?", detail: "",

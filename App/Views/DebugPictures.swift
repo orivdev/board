@@ -59,6 +59,7 @@ import SwiftUI
         let mac = NSSize(width: 1280, height: 860)
         let connectView = AnyView(ConnectView(address: SampleBoard.address, code: "K7PM-4WQX").environment(normal))
         let chatView = ChatScreen(target: .board("main"), title: "All projects", sample: SampleBoard.chat)
+        let typedChat = ChatScreen(target: .board("main"), title: "All projects", sample: SampleBoard.chat, draft: "Publish the winter page now")
         let settingsView = SettingsView(isSheet: false, sampleDevices: SampleBoard.devices)
         let chiefSettings = ChiefSettingsView(sample: SampleBoard.chiefSettings)
         let chiefBrain = ChiefBrainView(sample: SampleBoard.chiefBrain)
@@ -87,6 +88,8 @@ import SwiftUI
             ("tasks-mac-dark", { macFrame(model: normal, spot: .tasks) { TasksView() } }, .dark),
             ("chat-mac-light", { macFrame(model: normal, spot: .chat) { chatView } }, .light),
             ("chat-mac-dark", { macFrame(model: normal, spot: .chat) { chatView } }, .dark),
+            ("chat-typed-mac-light", { macFrame(model: normal, spot: .chat) { typedChat } }, .light),
+            ("chat-typed-mac-dark", { macFrame(model: normal, spot: .chat) { typedChat } }, .dark),
             ("projects-mac-light", { macFrame(model: normal, spot: .projects) { ProjectsView() } }, .light),
             ("project-mac-light", { macFrame(model: normal, spot: .projects) { ProjectView(id: "catalog") } }, .light),
             ("project-mac-dark", { macFrame(model: normal, spot: .projects) { ProjectView(id: "catalog") } }, .dark),

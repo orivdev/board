@@ -25,9 +25,10 @@ struct ChatScreen: View {
     @State private var availableWidth: CGFloat = 0
 
     #if DEBUG
-    init(target: ChatTarget, title: String, sample: ChatView? = nil) {
+    init(target: ChatTarget, title: String, sample: ChatView? = nil, draft: String = "") {
         self.target = target; self.title = title; self.sample = sample
         if let sample { _chat = State(initialValue: sample); _loaded = State(initialValue: true) }
+        _draft = State(initialValue: draft)
     }
     #endif
 
@@ -176,7 +177,7 @@ struct ChatScreen: View {
                     .padding(.vertical, 6)
                 Button("Send", systemImage: "arrow.up.circle.fill", action: send)
                     .labelStyle(.iconOnly).font(.title2).buttonStyle(.plain)
-                    .foregroundStyle(canSend ? Look.brandFill : Look.ink3.opacity(0.45)).disabled(!canSend)
+                    .foregroundStyle(canSend ? Self.sendColor : Look.ink3.opacity(0.45)).disabled(!canSend)
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
             .glassEffect(.regular.interactive(), in: .capsule)
@@ -187,6 +188,9 @@ struct ChatScreen: View {
     }
 
     private var canSend: Bool { pending == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// Brand green reads at 7:1 or more on the composer in light and dark.
+    static let sendColor = Look.brand
 
     /// Over iCloud each read is a round trip through another Mac, so an open chat reads less often.
     static func pause(busy: Bool, cloud: Bool) -> Duration {
